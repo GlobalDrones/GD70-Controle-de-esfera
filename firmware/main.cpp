@@ -1339,6 +1339,126 @@ void parada_geral() {
   Serial.println(">> [STM]: PARADA GERAL (loops off + ESCs neutro + mecanismos)");
 }
 
+// =========================================================================================
+// --- PERSISTENCIA DE CALIBRACAO EM JSON (STM32 <-> RASPBERRY PI) ---
+// =========================================================================================
+static uint8_t calib_xor(const char *data, size_t len) {
+  uint8_t cs = 0;
+  for (size_t i = 0; i < len; i++) {
+    cs ^= (uint8_t)data[i];
+  }
+  return cs;
+}
+
+// Envia os 5 parametros atuais para a Raspberry gravar em calib.json
+void enviar_calibracao_json() {
+  char body[128];
+  int len = snprintf(
+    body,
+    sizeof(body),
+    "CAL_SAVE:%.6f,%.6f,%.6f,%.6f,%.6f",
+    gyro_bias[0],
+    gyro_bias[1],
+    gyro_bias[2],
+    theta_offset_x,
+    theta_offset_y
+  );
+  if (len <= 0 || (size_t)len >= sizeof(body)) return;
+
+  uint8_t cs = calib_xor(body, (size_t)len);
+  char frame[144];
+  snprintf(frame, sizeof(frame), "%s*%02X", body, cs);
+  Serial.println(frame);
+}
+
+// Aplica os 5 parametros recebidos via "CAL_LOAD:gx,gy,gz,tx,ty*XX"
+bool carregar_calibracao_json(const char *line) {
+  const char *PREFIX = "CAL_LOAD:";
+  const size_t PREFIX_LEN = 9;
+  if (strncmp(line, PREFIX, PREFIX_LEN) != 0) return false;
+
+  const char *star = strchr(line, '*');
+  if (star == nullptr || strlen(star + 1) != 2) {
+    Serial.println("CAL_ACK:ERR_NO_CS");
+    return true;
+  }
+
+  char *csEnd = nullptr;
+  unsigned long rxCs = strtoul(star + 1, &csEnd, 16);
+  if (csEnd != (star + 3)) {
+    Serial.println("CAL_ACK:ERR_CS_FMT");
+    return true;
+  }
+
+  size_t bodyLen = (size_t)(star - line);
+  if ((uint8_t)rxCs != calib_xor(line, bodyLen)) {
+    Serial.println("CAL_ACK:ERR_CHECKSUM");
+    return true;
+  }
+
+  if (bodyLen <= PREFIX_LEN) {
+    Serial.println("CAL_ACK:ERR_EMPTY");
+    return true;
+  }
+
+  size_t csvLen = bodyLen - PREFIX_LEN;
+  char csvBuf[128];
+  if (csvLen >= sizeof(csvBuf)) {
+    Serial.println("CAL_ACK:ERR_OVERFLOW");
+    return true;
+  }
+  memcpy(csvBuf, line + PREFIX_LEN, csvLen);
+  csvBuf[csvLen] = '\0';
+
+  float parsed[5];
+  char *savePtr = nullptr;
+  char *tok = strtok_r(csvBuf, ",", &savePtr);
+  for (int i = 0; i < 5; i++) {
+    if (tok == nullptr) {
+      Serial.println("CAL_ACK:ERR_COUNT");
+      return true;
+    }
+    char *numEnd = nullptr;
+    float v = strtof(tok, &numEnd);
+    if (numEnd == tok || !isfinite(v)) {
+      Serial.println("CAL_ACK:ERR_FLOAT");
+      return true;
+    }
+    parsed[i] = v;
+    tok = strtok_r(nullptr, ",", &savePtr);
+  }
+  if (tok != nullptr) {
+    Serial.println("CAL_ACK:ERR_EXTRA");
+    return true;
+  }
+
+  // Garante malhas desligadas e aplica os offsets persistidos
+  parada_geral();
+  gyro_bias[0]   = parsed[0];
+  gyro_bias[1]   = parsed[1];
+  gyro_bias[2]   = parsed[2];
+  theta_offset_x = parsed[3];
+  theta_offset_y = parsed[4];
+
+  // Zera estados/integradores exatamente como calibrar_mpu() faz
+  sx_est = 0.0f; sy_est = 0.0f; wx_est = 0.0f; wy_est = 0.0f;
+  vpin_x = vpin_y = vcg_x = vcg_y = 0.0f;
+  xob_x = xob_y = vob_x = vob_y = 0.0f;
+  alfa_x = alfa_y = wxa_prev = wya_prev = 0.0f;
+  rate_z_filt = 0.0f;
+  yaw_gyro = desired_yaw;
+  integral_error_yaw = 0.0f;
+  mpu_falhas = 0;
+  mpu_falhou = false;
+  calib_ok = true;
+  last_swing_us = micros();
+  last_time_us = last_swing_us;
+
+  Serial.println("CAL_ACK:OK");
+  eco(">> [MPU]: calibracao carregada do JSON da Raspberry (malhas liberadas).");
+  return true;
+}
+
 void comando_char(char c) {
   bateuCima  = (digitalRead(FIM_CURSO_CIMA) == HIGH);
   bateuBaixo = (digitalRead(FIM_CURSO_BAIXO) == HIGH);
@@ -1392,12 +1512,14 @@ void comando_char(char c) {
       acionar_corte_emergencia();
       break;
     case 'z': case 'Z': {
-      // (SC-04) 'z' recusa se houver movimento; 'Z' forca. Malhas sao desligadas antes
-      // (FW-09): a calibracao bloqueia ~9 s e os ESCs nao podem ficar no ultimo PWM.
       parada_geral();
       bool ok = calibrar_mpu(true, c == 'Z');
       eco(ok ? ">> [MPU]: calibracao OK" : ">> [MPU]: calibracao RECUSADA (malhas bloqueadas)");
-      if (!ok) calib_ok = false;
+      if (ok) {
+        enviar_calibracao_json();
+      } else {
+        calib_ok = false;
+      }
       break;
     }
     case 't':
@@ -1420,6 +1542,9 @@ void comando_char(char c) {
 
 void comando_linha(const String &cmd) {
   if (cmd.length() == 0) return;
+
+  // Carregamento de calibracao persistida pela Raspberry Pi
+  if (carregar_calibracao_json(cmd.c_str())) return;
 
   // '0' sozinho na linha: zera o setpoint (era comando imediato e corrompia "0.5" — SC-10)
   if (cmd == "0") { comando_char('0'); return; }
@@ -1621,9 +1746,10 @@ void processar_serial(Stream &porta, String &buf, bool &descartando) {
       // (FW-13) linha longa demais: ignora ate o fim da linha (o resto nao vira comando)
     } else if (buf.length() == 0 && eh_comando_imediato(c)) {
       comando_char(c);
-    } else {
+    else {
       buf += c;
-      if (buf.length() > 60) { buf = ""; descartando = true; }
+      if (buf.length() > 128) { buf = ""; descartando = true; }
+    }
     }
   }
 }
@@ -1747,6 +1873,7 @@ void setup() {
     calib_ok = false;
     Serial.println("[AVISO] Calibracao de boot recusada/falhou: malhas bloqueadas ate um 'z' valido.");
   }
+  Serial.println("CAL_REQ");
 
   yaw_gyro = 0.0f;
   last_time_us = micros();

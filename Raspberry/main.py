@@ -3,7 +3,7 @@ from serial_communication import *
 from camera_and_image_manipulation import *
 from configs import *
 from pwm_input import iniciar_pwm_control
-
+from calibration_manager import CalibrationManager
 
 # Teclas que vao diretamente para o STM32.
 TECLAS_STM = set("wsxadcekypzt0F")
@@ -11,21 +11,39 @@ TECLAS_STM = set("wsxadcekypzt0F")
 # Controle de transmissão de ângulo pela visão.
 visao_atualiza_angulo = True
 
+# Gerenciador de persistência da calibração (salva em ../calib.json)
+calib_manager = CalibrationManager()
+
+def _processar_linha_com_calib(linha: str) -> None:
+    if calib_manager.handle_serial_line(linha):
+        return
+    _orig_processar_telemetria(linha)
+
+serial_communication.processar_linha_telemetria = _processar_linha_com_calib
+
+# Inicializa a thread de telemetria (usa auto-reconexao mesmo se arduino iniciar None).
+threading.Thread(
+    target=thread_leitura_telemetria,
+    daemon=True
+).start()
+
+
 ROI_RADIUS_BASE = 300
-# Inicializa a thread de telemetria.
-if arduino is not None:
-    threading.Thread(
-        target=thread_leitura_telemetria,
-        daemon=True
-    ).start()
-
-
 # ===========================================================================
 # MAIN
 # ===========================================================================
 
 def main():
     global visao_atualiza_angulo, GUI_ENABLED
+
+    # Envia calib.json para o STM32 em background (send_cmd_serial ja adiciona '\n')
+    calib_manager.start_sync_thread(
+        write_fn=lambda frame: send_cmd_serial(frame.rstrip("\r\n"), verbose=False),
+        encode_bytes=False,
+        boot_delay=0.3,
+        ack_timeout=1.5,
+        retries=5,
+    )
 
     cmtx0, dist0, cmtx1, dist1, R_rel, T_rel = load_params()
 
