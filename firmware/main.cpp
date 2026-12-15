@@ -334,6 +334,7 @@ float acc_mag_g = 1.0f;             // Modulo da aceleracao medida [g]
 
 // Estado das Malhas de Controle
 bool  yaw_ativo = false;            // Inicia DESLIGADO no boot
+bool  yaw_manual = false;           // false = segue visao (H1); true = heading manual por incrementos/slider (H2)
 bool  anti_balanco_ativo = false;   // Inicia DESLIGADO no boot
 bool  sw_hysteresis_on = false;
 bool  repouso_prumo_ativo = false;  // Histerese de repouso do pendulo no prumo
@@ -912,8 +913,10 @@ void passo_controle_yaw(float dt) {
   // fecha pelo gyro (200 Hz), em vez de segurar o bearing velho como erro.
   if (vision_novo) {
     vision_novo = false;
-    float yaw_no_quadro = yaw_gyro - rate_z_filt * vision_idade_s;
-    desired_yaw = wrap180(yaw_no_quadro + vision_bearing);
+    if (!yaw_manual) {
+      float yaw_no_quadro = yaw_gyro - rate_z_filt * vision_idade_s;
+      desired_yaw = wrap180(yaw_no_quadro + vision_bearing);
+    }
   }
   pos_error_yaw = wrap180(desired_yaw - yaw_gyro);
 
@@ -1327,6 +1330,7 @@ void set_gains_from_struct() {
 
 void parada_geral() {
   yaw_ativo = false;
+  yaw_manual = false;
   anti_balanco_ativo = false;
   wizard_motor = -1;
   wizard_remaining_ms = 0;
@@ -1485,12 +1489,14 @@ void comando_char(char c) {
         break;
       }
       yaw_ativo = !yaw_ativo;
-      Serial.println(yaw_ativo ? ">> [YAW]: ATIVADO" : ">> [YAW]: DESATIVADO");
       if (!yaw_ativo) {
+        yaw_manual = false;
         integral_error_yaw = 0.0f;
         tz_cmd = 0.0f;
         yaw_em_repouso = false;
       }
+      Serial.println(yaw_ativo ? (yaw_manual ? ">> [YAW]: ATIVADO (MANUAL)" : ">> [YAW]: ATIVADO (VISAO)")
+                               : ">> [YAW]: DESATIVADO");
       break;
     case 'p':   // (era b/B/p/P: um comando, uma letra — docs/COMANDOS.md)
       if (!anti_balanco_ativo && (!calib_ok || mpu_falhou)) {   // (FW-18)
@@ -1702,6 +1708,52 @@ void comando_linha(const String &cmd) {
     return;
   }
 
+  // H0 / H1 / H2: modo explicito de Heading (0=OFF, 1=VISAO, 2=MANUAL)
+  // HA<graus>: setpoint absoluto de Heading em modo manual (usado pelo slider)
+  if (cmd[0] == 'H' && cmd.length() >= 2) {
+    if (cmd[1] == '0') {
+      yaw_ativo = false;
+      yaw_manual = false;
+      integral_error_yaw = 0.0f;
+      tz_cmd = 0.0f;
+      yaw_em_repouso = false;
+      eco(">> [YAW]: DESATIVADO (H0)");
+      return;
+    }
+    if (cmd[1] == '1' || cmd[1] == '2') {
+      if (!calib_ok || mpu_falhou) {
+        eco("[RECUSADO] Yaw: MPU sem calibracao valida ou em falha. Rode 'z' com a esfera parada.");
+        return;
+      }
+      bool novo_manual = (cmd[1] == '2');
+      bool mudando_estado = (!yaw_ativo || yaw_manual != novo_manual);
+      yaw_ativo = true;
+      yaw_manual = novo_manual;
+      if (mudando_estado) {
+        desired_yaw = yaw_gyro;
+        integral_error_yaw = 0.0f;
+        yaw_em_repouso = false;
+      }
+      if (yaw_manual) vision_novo = false;
+      eco(yaw_manual ? ">> [YAW]: MODO MANUAL ATIVADO (H2 — visao ignorada no setpoint)"
+                     : ">> [YAW]: MODO VISAO ATIVADO (H1 — seguindo angulo da camera)");
+      return;
+    }
+    if (cmd[1] == 'A' && cmd.length() > 2) {
+      float ang = NAN;
+      if (!ler_float(cmd.substring(2), ang) || fabsf(ang) > 360.0f) {
+        eco("[RECUSADO] HA invalido (|graus| <= 360)");
+        return;
+      }
+      desired_yaw = wrap180(ang);
+      integral_error_yaw = 0.0f;
+      yaw_em_repouso = false;
+      Serial.print(">> [YAW MANUAL] setpoint = ");
+      Serial.println(desired_yaw, 2);
+      return;
+    }
+  }
+
   // <numero>: novo setpoint de angulo de Yaw [graus]
   char c0 = cmd[0];
   if (isdigit(c0) || c0 == '-' || c0 == '+' || c0 == '.') {
@@ -1710,8 +1762,13 @@ void comando_linha(const String &cmd) {
       eco("[RECUSADO] setpoint de yaw invalido (|graus| <= 360)");
       return;
     }
-    yaw_gyro = 0.0f;
-    desired_yaw = ang;
+    if (yaw_manual) {
+      // Em modo manual, incrementos (+5, +10, +15, -5, ...) acumulam sobre o setpoint atual
+      desired_yaw = wrap180(desired_yaw + ang);
+    } else {
+      yaw_gyro = 0.0f;
+      desired_yaw = ang;
+    }
     integral_error_yaw = 0.0f;
     yaw_em_repouso = false;
     String msg = ">> NOVO ANGULO APLICADO: " + String(desired_yaw, 2);
@@ -1763,7 +1820,7 @@ void enviar_telemetria() {
   // flags: 1 yaw_on | 2 swing_on | 4 calib_ok | 8 visao | 16 wizard | 32 MPU em falha |
   //        64 repouso no prumo | 128 yaw em repouso | 256 vel_mode 1 (CG absoluto) |
   //        512 vel_mode 2 (cabo relativo) | 1024 pinca subindo | 2048 pinca descendo |
-  //        4096 fim de curso cima | 8192 fim de curso baixo
+  //        4096 fim de curso cima | 8192 fim de curso baixo | 16384 heading manual
   unsigned flags = (yaw_ativo ? 1 : 0) |
                    (anti_balanco_ativo ? 2 : 0) |
                    (calib_ok ? 4 : 0) |
@@ -1777,7 +1834,8 @@ void enviar_telemetria() {
                    (estadoMotor == 1 ? 1024 : 0) |
                    (estadoMotor == -1 ? 2048 : 0) |
                    (bateuCima ? 4096 : 0) |
-                   (bateuBaixo ? 8192 : 0);
+                   (bateuBaixo ? 8192 : 0) |
+                   (yaw_manual ? 16384 : 0);
 
   char line[320], num[16];
   int n = snprintf(line, sizeof(line), "TEL,%lu,", millis());

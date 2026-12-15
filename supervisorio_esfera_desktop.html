@@ -427,6 +427,21 @@
       align-items: baseline;
       font-size: 0.72rem;
     }
+    .heading-mode-bar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+    .heading-manual-box {
+      display: flex; flex-direction: column; gap: 5px;
+      padding: 6px; border-radius: 6px;
+      border: 1px solid var(--border-color);
+      background: rgba(15, 23, 42, 0.55);
+      transition: opacity 0.15s, border-color 0.15s;
+    }
+    .heading-manual-box.active { border-color: var(--amber); background: rgba(245, 158, 11, 0.08); }
+    .heading-manual-box.locked { opacity: 0.48; }
+    .heading-slider-row { display: flex; align-items: center; gap: 4px; }
+    .heading-slider-row input { flex: 1; padding: 0; }
+    .heading-steps-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 3px; }
+    .heading-steps-grid .btn { padding: 4px 2px; font-size: 0.66rem; }
+    .heading-manual-hint { font-size: 0.64rem; color: var(--text-muted); line-height: 1.2; }
     @keyframes spinCW {
       from { transform: rotate(0deg); }
       to   { transform: rotate(360deg); }
@@ -576,21 +591,42 @@
           🛡️ ANTI-BALANÇO (p): ON
         </button>
         <button class="btn btn-primary" id="btnToggleHead" onclick="toggleHeadingLoop()">
-          🧭 HEADING (y): ON
+          👁️ HEADING (y): VISÃO
         </button>
       </div>
 
       <div class="form-group">
         <label class="form-label">
-          <span>Heading Desejado (ψ_des):</span>
+          <span>Modo de Heading:</span>
+          <span id="lblHeadMode" style="color:var(--cyan); font-weight:700;">VISÃO</span>
+        </label>
+        <div class="heading-mode-bar">
+          <button class="btn btn-off" id="btnHeadModeOff" onclick="setHeadingMode('off')">⚪ OFF</button>
+          <button class="btn btn-primary" id="btnHeadModeVision" onclick="setHeadingMode('vision')">👁️ VISÃO</button>
+          <button class="btn btn-off" id="btnHeadModeManual" onclick="setHeadingMode('manual')">🎛️ MANUAL</button>
+        </div>
+      </div>
+
+      <div class="heading-manual-box locked" id="headingManualBox">
+        <label class="form-label" style="margin:0;">
+          <span>Heading Manual (ψ_des):</span>
           <span id="lblYawDes" style="color:var(--cyan); font-weight:700;">0.0°</span>
         </label>
-        <div style="display:flex; gap:4px;">
-          <button class="btn" onclick="stepHeading(-15)">-15° ([)</button>
-          <input type="range" id="sliderYawDes" min="-180" max="180" step="1" value="0" class="form-control" style="flex:1; padding:0;" oninput="setHeadingAbsolute(parseFloat(this.value))">
-          <button class="btn" onclick="stepHeading(15)">+15° (])</button>
-          <button class="btn" onclick="zeroHeading()">0° (0)</button>
+        <div class="heading-slider-row">
+          <input type="range" id="sliderYawDes" min="-180" max="180" step="1" value="0" class="form-control"
+                 onpointerdown="sliderYawDragging=true" onpointerup="sliderYawDragging=false" onpointercancel="sliderYawDragging=false"
+                 oninput="setHeadingAbsolute(parseFloat(this.value), false)" onchange="sliderYawDragging=false; setHeadingAbsolute(parseFloat(this.value), true)">
+          <button class="btn" id="btnYawZero" onclick="zeroHeading()">0°</button>
         </div>
+        <div class="heading-steps-grid">
+          <button class="btn" data-yaw-step onclick="stepHeading(-15)">-15°</button>
+          <button class="btn" data-yaw-step onclick="stepHeading(-10)">-10°</button>
+          <button class="btn" data-yaw-step onclick="stepHeading(-5)">-5°</button>
+          <button class="btn" data-yaw-step onclick="stepHeading(5)">+5°</button>
+          <button class="btn" data-yaw-step onclick="stepHeading(10)">+10°</button>
+          <button class="btn" data-yaw-step onclick="stepHeading(15)">+15°</button>
+        </div>
+        <div class="heading-manual-hint" id="lblHeadingManualHint">Ative 🎛️ MANUAL para mover por incrementos ou slider.</div>
       </div>
 
       <div style="display:grid; grid-template-columns: 1fr 1fr; gap:5px;">
@@ -1621,6 +1657,7 @@
       bearing_deg: 0.0,
       xy_on: true,
       yaw_on: true,
+      yaw_manual: false,
       vision_on: false,
       enc_ok: true,
       enc_voltas: 0.0,
@@ -1635,6 +1672,9 @@
 
     let poliaHoldTimer = null;
     let poliaHoldDir = 0; // -1 = 'a' (abrindo), +1 = 'd' (fechando), 0 = parado
+    let simHeadingManual = false;
+    let sliderYawDragging = false;
+    let lastSliderYawSendMs = 0;
 
     const MAX_HIST = 800; // ~32 s @ 25 Hz
     const hist = {
@@ -1780,6 +1820,7 @@
         activeState.bearing_deg = visionState.active ? visionState.bearing_deg : 0.0;
         activeState.xy_on = controller.xy_enabled;
         activeState.yaw_on = controller.heading_enabled;
+        activeState.yaw_manual = controller.heading_enabled && simHeadingManual;
         activeState.vision_on = visionState.active;
 
         if (simTelAccum >= 0.04) { // 25 Hz log (mesma taxa do TEL)
@@ -1863,6 +1904,7 @@
         activeState.yaw_on = Boolean(flags & 1);
         activeState.xy_on = Boolean(flags & 2);
         activeState.vision_on = Boolean(flags & 8);
+        activeState.yaw_manual = Boolean(flags & 16384);
         // Estado das malhas vem SEMPRE do STM (os comandos p/y são toggles):
         controller.xy_enabled = activeState.xy_on;
         controller.heading_enabled = activeState.yaw_on;
@@ -2221,10 +2263,44 @@
       }
     }
 
+    function isHeadingManualActive() {
+      return Boolean(activeState.yaw_on && activeState.yaw_manual);
+    }
+
+    function setHeadingMode(mode) {
+      if (isReal()) {
+        if (mode === "off") sendRawCmd("H0");
+        else if (mode === "vision") sendRawCmd("H1");
+        else if (mode === "manual") sendRawCmd("H2");
+        return;
+      }
+      if (mode === "off") {
+        controller.heading_enabled = false;
+        simHeadingManual = false;
+        logMsg("🧭 Simulador: HEADING DESLIGADO.");
+      } else if (mode === "vision") {
+        controller.heading_enabled = true;
+        simHeadingManual = false;
+        controller.pid_heading_rate.reset();
+        logMsg("👁️ Simulador: HEADING em modo VISÃO.");
+      } else if (mode === "manual") {
+        controller.heading_enabled = true;
+        simHeadingManual = true;
+        controller._vision_pointing_error = null;
+        const curDeg = rad2deg(plant.state.heading);
+        controller.setHeadingDeg(curDeg);
+        controller.pid_heading_rate.reset();
+        updateSliderYawUI(curDeg);
+        logMsg(`🎛️ Simulador: HEADING MANUAL ativado (travado em ${curDeg.toFixed(1)}°).`);
+      }
+    }
+
     function toggleHeadingLoop() {
       if (isReal()) { sendRawCmd("y"); return; }
       controller.heading_enabled = !controller.heading_enabled;
-      if (controller.heading_enabled) {
+      if (!controller.heading_enabled) {
+        simHeadingManual = false;
+      } else {
         controller.pid_heading_rate.reset();
       }
     }
@@ -2233,26 +2309,42 @@
       // A parada geral vai SEMPRE ao STM (segurança), e para o sim também.
       controller.xy_enabled = false;
       controller.heading_enabled = false;
+      simHeadingManual = false;
       cluster.reset();
       sendRawCmd("k");
       logMsg("🛑 PARADA GERAL (k): malhas desligadas e motores em 1500 µs.");
     }
 
     function stepHeading(deltaDeg) {
-      if (isReal()) { sendRawCmd(deltaDeg.toFixed(3)); return; }   // degrau relativo no STM
+      if (!isHeadingManualActive()) {
+        logMsg("Ative o modo 🎛️ HEADING MANUAL para usar incrementos.");
+        return;
+      }
+      if (isReal()) { sendRawCmd(deltaDeg.toFixed(1)); return; }   // incremento relativo acumulado no STM (modo manual)
       const newDeg = rad2deg(controller._heading_setpoint) + deltaDeg;
       controller.setHeadingDeg(newDeg);
       updateSliderYawUI(rad2deg(controller._heading_setpoint));
     }
 
-    function setHeadingAbsolute(deg) {
-      const delta = deg - rad2deg(controller._heading_setpoint);
-      controller.setHeadingDeg(deg);
+    function setHeadingAbsolute(deg, forceSend = false) {
+      if (!isHeadingManualActive()) return;
       updateSliderYawUI(deg);
-      if (isReal() && Math.abs(delta) > 1e-3) sendRawCmd(delta.toFixed(3));
+      if (isReal()) {
+        const now = performance.now();
+        if (forceSend || (now - lastSliderYawSendMs) >= 80) {
+          lastSliderYawSendMs = now;
+          sendRawCmd(`HA${deg.toFixed(1)}`, !forceSend);
+        }
+        return;
+      }
+      controller.setHeadingDeg(deg);
     }
 
     function zeroHeading() {
+      if (!isHeadingManualActive()) {
+        logMsg("Ative o modo 🎛️ HEADING MANUAL para zerar o setpoint.");
+        return;
+      }
       if (isReal()) { sendRawCmd("0"); return; }
       controller.setHeadingDeg(0.0);
       updateSliderYawUI(0.0);
@@ -2301,7 +2393,7 @@
       const b = parseFloat(document.getElementById("inputVisBearing").value) || 0.0;
       const d = parseFloat(document.getElementById("inputVisD").value);
       visionState = { active: true, bearing_deg: b, D_m: d, last_t: simTime };
-      controller.setPointingErrorDeg(b);
+      if (!simHeadingManual) controller.setPointingErrorDeg(b);
       // Contrato V<bearing> <D> exige espaço entre o bearing e a distância
       sendRawCmd(`V${b.toFixed(2)} ${d.toFixed(2)}`);
     }
@@ -2961,9 +3053,12 @@
       elXY.innerText = s.xy_on ? "XY: LIGADO" : "XY: DESLIGADO";
       elXY.style.color = s.xy_on ? "var(--green)" : "var(--red)";
 
+      const headManual = Boolean(s.yaw_on && s.yaw_manual);
+      const headVision = Boolean(s.yaw_on && !s.yaw_manual);
+
       const elHead = document.getElementById("statusHead");
-      elHead.innerText = s.yaw_on ? "HEADING: LIGADO" : "HEADING: DESLIGADO";
-      elHead.style.color = s.yaw_on ? "var(--green)" : "var(--red)";
+      elHead.innerText = headManual ? "HEADING: MANUAL" : (headVision ? "HEADING: VISÃO" : "HEADING: OFF");
+      elHead.style.color = headManual ? "var(--amber)" : (headVision ? "var(--green)" : "var(--red)");
 
       const elVis = document.getElementById("statusVision");
       elVis.innerText = s.vision_on ? `VISÃO: ON (${s.bearing_deg.toFixed(1)}°)` : "VISÃO: OFF";
@@ -2977,8 +3072,46 @@
       btnXY.className = s.xy_on ? "btn btn-success" : "btn btn-off";
 
       const btnHead = document.getElementById("btnToggleHead");
-      btnHead.innerText = s.yaw_on ? "🧭 HEADING (y): ON" : "⚪ HEADING (y): OFF";
-      btnHead.className = s.yaw_on ? "btn btn-primary" : "btn btn-off";
+      btnHead.innerText = headManual ? "🎛️ HEADING (y): MANUAL" : (headVision ? "👁️ HEADING (y): VISÃO" : "⚪ HEADING (y): OFF");
+      btnHead.className = headManual ? "btn btn-warning" : (headVision ? "btn btn-primary" : "btn btn-off");
+
+      const lblMode = document.getElementById("lblHeadMode");
+      if (lblMode) {
+        lblMode.innerText = headManual ? "MANUAL" : (headVision ? "VISÃO" : "DESATIVADO");
+        lblMode.style.color = headManual ? "var(--amber)" : (headVision ? "var(--cyan)" : "var(--text-muted)");
+      }
+      const bOff = document.getElementById("btnHeadModeOff");
+      const bVis = document.getElementById("btnHeadModeVision");
+      const bMan = document.getElementById("btnHeadModeManual");
+      if (bOff && bVis && bMan) {
+        bOff.className = !s.yaw_on ? "btn btn-danger" : "btn btn-off";
+        bVis.className = headVision ? "btn btn-primary" : "btn btn-off";
+        bMan.className = headManual ? "btn btn-warning" : "btn btn-off";
+      }
+      const manualBox = document.getElementById("headingManualBox");
+      if (manualBox) {
+        manualBox.classList.toggle("active", headManual);
+        manualBox.classList.toggle("locked", !headManual);
+        const sliderEl = document.getElementById("sliderYawDes");
+        const zeroEl = document.getElementById("btnYawZero");
+        if (sliderEl) {
+          sliderEl.disabled = !headManual;
+          if (!sliderYawDragging) {
+            const wDes = Math.round(((s.yaw_des_deg + 180.0) % 360.0 + 360.0) % 360.0 - 180.0);
+            sliderEl.value = wDes;
+            document.getElementById("lblYawDes").innerText = `${s.yaw_des_deg.toFixed(1)}°`;
+          }
+        }
+        if (zeroEl) zeroEl.disabled = !headManual;
+        manualBox.querySelectorAll("[data-yaw-step]").forEach(btn => { btn.disabled = !headManual; });
+        const hintEl = document.getElementById("lblHeadingManualHint");
+        if (hintEl) {
+          hintEl.innerText = headManual
+            ? "Modo MANUAL ativo — visão ignorada no setpoint; use os incrementos ou o slider."
+            : (headVision ? "Modo VISÃO ativo — acompanhando o ângulo detectado pela câmera."
+                          : "Heading desligado — ative 👁️ VISÃO ou 🎛️ MANUAL.");
+        }
+      }
 
       // HUD 3D (mesmo formato do interactive.py + twin/window.py)
       const dTxt = (s.D_m !== null && s.D_m >= 0) ? `${s.D_m.toFixed(2)} m` : "—";

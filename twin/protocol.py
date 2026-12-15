@@ -45,6 +45,7 @@ FLAG_REST_PLUMB = 64
 FLAG_YAW_REST = 128
 FLAG_VEL_ESTIMATOR = 256   # vel_mode 1 (CG absoluto)
 FLAG_VEL_CABLE = 512       # vel_mode 2 (cabo relativo + freio do bamboleio, padrão)
+FLAG_YAW_MANUAL = 16384    # heading manual (H2 — ignora visão no setpoint)
 
 
 @dataclass
@@ -80,6 +81,10 @@ class TelemetryFrame:
     @property
     def yaw_on(self) -> bool:
         return bool(self.flags & FLAG_YAW_ON)
+
+    @property
+    def yaw_manual(self) -> bool:
+        return bool(self.flags & FLAG_YAW_MANUAL)
 
     @property
     def swing_on(self) -> bool:
