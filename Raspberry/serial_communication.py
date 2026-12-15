@@ -115,6 +115,9 @@ bridge = Bridge(on_client_line=_on_bridge_line)
 bridge.start()
 
 
+_serial_write_lock = threading.Lock()
+
+
 def send_ang_serial(bearing, D=-1.0):
     """Envia a visão ao STM (contrato V do firmware v2): bearing COM SINAL
     (graus, no corpo) + distância D (m; -1 = sem estereoscopia). O bearing é
@@ -124,7 +127,8 @@ def send_ang_serial(bearing, D=-1.0):
         bearing = max(-90.0, min(90.0, float(bearing)))
         msg = f"V{bearing:.2f} {float(D):.2f}\n"
         try:
-            arduino.write(msg.encode("utf-8"))
+            with _serial_write_lock:
+                arduino.write(msg.encode("utf-8"))
         except Exception as e:
             print(f"[ERRO SERIAL] Falha ao enviar visão: {e}")
 
@@ -134,7 +138,8 @@ def send_cmd_serial(cmd, verbose=True):
     if arduino is not None and getattr(arduino, "is_open", False):
         msg = f"{cmd}\n"
         try:
-            arduino.write(msg.encode("utf-8"))
+            with _serial_write_lock:
+                arduino.write(msg.encode("utf-8"))
             if verbose and not cmd.startswith("V"):
                 print(f"[SERIAL] Comando enviado: {cmd}")
         except Exception as e:

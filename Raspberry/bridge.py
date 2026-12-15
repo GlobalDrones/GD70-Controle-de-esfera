@@ -72,6 +72,8 @@ def _make_http_handler(bridge):
             serve_dir = _PARENT_ROOT
 
     class _HTTPHandler(SimpleHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=serve_dir, **kwargs)
 
@@ -82,6 +84,7 @@ def _make_http_handler(bridge):
             parsed = urlparse(self.path)
 
             if parsed.path == "/api/stream":
+                self.close_connection = True
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -102,12 +105,14 @@ def _make_http_handler(bridge):
                 return
 
             if parsed.path == "/api/telemetria":
+                body = json.dumps({"line": bridge.last_line, "connected": bool(bridge.last_line)}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
-                payload = json.dumps({"line": bridge.last_line, "connected": bool(bridge.last_line)})
-                self.wfile.write(payload.encode("utf-8"))
+                self.wfile.write(body)
                 return
 
             if parsed.path == "/api/cmd":
@@ -120,14 +125,18 @@ def _make_http_handler(bridge):
                         ok = True
                     except Exception as exc:
                         print(f"[BRIDGE] erro ao encaminhar comando HTTP: {exc}")
+                body = json.dumps({"success": ok, "cmd": cmd}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
-                self.wfile.write(json.dumps({"success": ok, "cmd": cmd}).encode("utf-8"))
+                self.wfile.write(body)
                 return
 
             if parsed.path in ("/api/video", "/video", "/stream.mjpg"):
+                self.close_connection = True
                 self.send_response(200)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")

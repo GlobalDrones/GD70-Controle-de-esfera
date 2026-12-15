@@ -2142,16 +2142,23 @@
     }
 
     // --- Envio Unificado de Comandos ao Hardware (STM32) ---
-    async function sendRawCmd(cmd) {
+    async function sendRawCmd(cmd, silent = false) {
       const clean = cmd.trim();
       if (!clean) return;
 
       // 1. Via HTTP na Raspberry Pi (se conectado ao bridge.py ou servido por HTTP)
       if (evtSource || window.location.protocol.startsWith("http")) {
         const base = evtSource ? raspBaseUrl : "";
+        const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+        const tId = ctrl ? setTimeout(() => ctrl.abort(), 350) : null;
         try {
-          fetch(`${base}/api/cmd?c=${encodeURIComponent(clean)}`);
-        } catch (e) {}
+          await fetch(`${base}/api/cmd?c=${encodeURIComponent(clean)}`, {
+            cache: "no-store",
+            signal: ctrl ? ctrl.signal : undefined
+          });
+        } catch (e) {} finally {
+          if (tId) clearTimeout(tId);
+        }
       }
       // 2. Via Web Serial USB
       if (serialPort && serialPort.writable) {
@@ -2165,7 +2172,7 @@
       if (wsClient && wsClient.readyState === WebSocket.OPEN) {
         wsClient.send(clean + "\n");
       }
-      logMsg(`CMD → ${clean}`);
+      if (!silent) logMsg(`CMD → ${clean}`);
     }
 
     // =========================================================================
@@ -2364,19 +2371,35 @@
       }
     }
 
+    let poliaHoldInFlight = false;
+    let poliaHoldSeq = 0;
+
     function startPoliaHold(cmd) {
+      const dir = (cmd === "a") ? -1 : 1; // a = Abrir (-1), d = Fechar (+1)
+      if (poliaHoldTimer !== null && poliaHoldDir === dir) return;
       stopPoliaHold(false);
-      poliaHoldDir = (cmd === "a") ? -1 : 1; // a = Abrir (-1), d = Fechar (+1)
+      poliaHoldDir = dir;
+      const mySeq = ++poliaHoldSeq;
       if (isReal()) {
-        sendRawCmd(cmd);
+        poliaHoldInFlight = true;
+        sendRawCmd(cmd, false).finally(() => {
+          if (poliaHoldSeq === mySeq) poliaHoldInFlight = false;
+        });
         poliaHoldTimer = setInterval(() => {
-          if (isReal()) sendRawCmd(cmd);
-        }, 100); // alimenta o watchdog de 250 ms da polia no STM32
+          if (!isReal() || poliaHoldSeq !== mySeq) return;
+          if (poliaHoldInFlight) return;
+          poliaHoldInFlight = true;
+          sendRawCmd(cmd, true).finally(() => {
+            if (poliaHoldSeq === mySeq) poliaHoldInFlight = false;
+          });
+        }, 120); // alimenta o watchdog de 600 ms da polia no STM32 (5x de folga)
       }
     }
 
     function stopPoliaHold(forceStopCmd = false) {
       const wasMoving = (poliaHoldTimer !== null || poliaHoldDir !== 0);
+      poliaHoldSeq++;
+      poliaHoldInFlight = false;
       if (poliaHoldTimer !== null) {
         clearInterval(poliaHoldTimer);
         poliaHoldTimer = null;
@@ -2435,10 +2458,14 @@
       } else if (k === "w" || k === "s" || k === "x") {
         cmdPinca(k);
       } else if (TECLAS_STM_DIRETAS.has(k)) {
-        if (k === "a" || k === "d") heldKeys.add(k);
-        if (k === "c") { heldKeys.delete("a"); heldKeys.delete("d"); stopPoliaHold(false); }
+        if (k === "a" || k === "d") {
+          heldKeys.add(k);
+          if (!e.repeat) startPoliaHold(k);
+          return;
+        }
+        if (k === "c") { heldKeys.delete("a"); heldKeys.delete("d"); stopPoliaHold(true); return; }
         if (isReal()) sendRawCmd(k);
-        else if (k !== "a" && k !== "d" && k !== "c") logMsg(`Tecla '${k}' é comando do STM — sem efeito no simulador.`);
+        else logMsg(`Tecla '${k}' é comando do STM — sem efeito no simulador.`);
       } else if (k === "r") {
         if (!isReal()) resetSession();
       } else if (k === " ") {
@@ -2448,8 +2475,14 @@
     });
 
     window.addEventListener("keyup", (e) => {
+      const kl = e.key.toLowerCase();
       heldKeys.delete(e.key);
-      heldKeys.delete(e.key.toLowerCase());
+      heldKeys.delete(kl);
+      if (kl === "a" || kl === "d") {
+        if (heldKeys.has("a")) startPoliaHold("a");
+        else if (heldKeys.has("d")) startPoliaHold("d");
+        else stopPoliaHold(false);
+      }
     });
 
     // =========================================================================

@@ -364,7 +364,7 @@ int  estadoMotor = 0;
 bool bateuCima = false, bateuBaixo = false;
 
 unsigned long ultimo_comando_polia_ms = 0;
-const unsigned long TIMEOUT_POLIA_MS  = 250; // Watchdog de seguranca da polia [ms]
+const unsigned long TIMEOUT_POLIA_MS  = 600; // Watchdog de seguranca da polia [ms] (tolera jitter Wi-Fi/HTTP)
 bool polia_em_movimento = false;
 int  polia_sentido = 0; // -1 = Abrindo ('a'), +1 = Fechando ('d'), 0 = Parado ('c')
 
@@ -1108,6 +1108,7 @@ void pararBTS() {
 }
 
 void girarSentidoA() {
+  bool mudou = (!polia_em_movimento || polia_sentido != -1);
   ativarDriver();
   digitalWrite(POLIA_RPWM_PIN, HIGH);
   digitalWrite(POLIA_LPWM_PIN, LOW);
@@ -1115,10 +1116,11 @@ void girarSentidoA() {
   ultimo_comando_polia_ms = millis();
   polia_em_movimento = true;
   polia_sentido = -1; // 'a' = ABRIR
-  Serial.println(">> POLIA: ABRINDO (Sentido A)");
+  if (mudou) Serial.println(">> POLIA: ABRINDO (Sentido A)");
 }
 
 void girarSentidoD() {
+  bool mudou = (!polia_em_movimento || polia_sentido != 1);
   ativarDriver();
   digitalWrite(POLIA_RPWM_PIN, LOW);
   digitalWrite(POLIA_LPWM_PIN, HIGH);
@@ -1126,7 +1128,7 @@ void girarSentidoD() {
   ultimo_comando_polia_ms = millis();
   polia_em_movimento = true;
   polia_sentido = 1;  // 'd' = FECHAR
-  Serial.println(">> POLIA: FECHANDO (Sentido D)");
+  if (mudou) Serial.println(">> POLIA: FECHANDO (Sentido D)");
 }
 
 void eco(const String &msg);
