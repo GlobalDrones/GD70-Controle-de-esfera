@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bancada Virtual — Esfera GD70</title>
+  <style>
+    :root {
+      --bg-dark: #070b14;
+      --bg-panel: #0f172a;
+      --bg-card: #162033;
+      --border: #24324a;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --blue: #2563eb;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
+    body {
+      background: var(--bg-dark);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      padding: 8px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-dot {
+      width: 30px; height: 30px; border-radius: 7px;
+      background: linear-gradient(135deg, var(--purple), var(--cyan));
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 0.78rem; color: #070b14;
+    }
+    .brand h1 { font-size: 0.96rem; letter-spacing: 0.3px; }
+    .brand p { font-size: 0.7rem; color: var(--muted); }
+    .top-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      padding: 4px 9px; border-radius: 999px; font-size: 0.72rem; font-weight: 600;
+      border: 1px solid var(--border); background: var(--bg-card); color: var(--muted);
+    }
+    .pill.ok { color: var(--green); border-color: rgba(16,185,129,0.45); }
+    .pill.warn { color: var(--amber); border-color: rgba(245,158,11,0.5); }
+    .pill.err { color: var(--red); border-color: rgba(239,68,68,0.5); }
+
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 410px;
+      min-height: 0;
+    }
+    .sup-pane {
+      position: relative;
+      border-right: 1px solid var(--border);
+      background: #000;
+    }
+    .sup-pane iframe {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      display: block;
+    }
+    .bench-pane {
+      background: var(--bg-panel);
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.74rem;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--cyan);
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 5px;
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 0.76rem; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+
+    .btn {
+      padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+      background: #1e293b; color: var(--text); font-size: 0.74rem; font-weight: 600;
+      cursor: pointer; transition: 0.12s;
+    }
+    .btn:hover { background: #2c3b52; }
+    .btn.active, .btn.primary { background: var(--blue); border-color: #3b82f6; color: #fff; }
+    .btn.success { background: #059669; border-color: var(--green); color: #fff; }
+    .btn.warn { background: #b45309; border-color: var(--amber); color: #fff; }
+    .btn.danger { background: #b91c1c; border-color: var(--red); color: #fff; }
+
+    input[type="range"] { width: 100%; accent-color: var(--cyan); cursor: pointer; }
+    .mono { font-family: Consolas, 'Courier New', monospace; }
+    .val { color: var(--cyan); font-weight: 700; font-family: Consolas, monospace; }
+
+    .cam-preview {
+      width: 100%;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #070b14;
+      aspect-ratio: 16 / 9;
+      object-fit: contain;
+      display: block;
+    }
+    .wd-bar-bg {
+      height: 12px;
+      background: #0b1120;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .wd-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--green);
+      transition: width 0.08s linear;
+    }
+    .kpi-mini-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .kpi-mini {
+      background: #0b1120;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 0.71rem;
+    }
+    .kpi-mini span { display: block; color: var(--muted); font-size: 0.65rem; }
+    .kpi-mini strong { font-family: Consolas, monospace; font-size: 0.84rem; color: var(--text); }
+
+    .log-box {
+      background: #060911;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px;
+      height: 160px;
+      overflow-y: auto;
+      font-family: Consolas, monospace;
+      font-size: 0.69rem;
+      line-height: 1.45;
+    }
+    .log-line { white-space: pre-wrap; word-break: break-word; }
+    .log-rx { color: #38bdf8; }
+    .log-tx { color: #34d399; }
+    .log-sim { color: #fbbf24; }
+
+    @media (max-width: 1050px) {
+      .workspace { grid-template-columns: 1fr; grid-template-rows: 55vh 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-dot">SIM</div>
+      <div>
+        <h1>BANCADA VIRTUAL — ESFERA GD70</h1>
+        <p>STM32F4 Virtual (200 Hz) + Visão Estéreo em Malha Fechada + Supervisório Real</p>
+      </div>
+    </div>
+    <div class="top-controls">
+      <button class="btn primary" id="btnViewUniRC" onclick="loadSupervisorio('/supervisorio_esfera.html', true)">📱 UniRC 7</button>
+      <button class="btn" id="btnViewDesktop" onclick="loadSupervisorio('/supervisorio_esfera_desktop.html', false)">🖥️ Desktop 3D</button>
+      <a class="btn" id="lnkOpenTab" href="/supervisorio_esfera.html" target="_blank" style="text-decoration:none;">↗ Abrir em nova aba</a>
+      <span class="pill ok" id="pillEngine">Visão: ...</span>
+      <span class="pill" id="pillHeadMode">Heading: OFF</span>
+      <button class="btn danger" onclick="simAction('reset_sim')">🔄 Reset Bancada</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- ESQUERDA: O SUPERVISÓRIO REAL CONECTADO VIA HTTP/SSE/MJPEG AO SERVIDOR VIRTUAL -->
+    <div class="sup-pane">
+      <iframe id="supFrame" src="/supervisorio_esfera.html"></iframe>
+    </div>
+
+    <!-- DIREITA: CONTROLES DO AMBIENTE, VISÃO ESTÉREO, REDE/WATCHDOG E SERIAL -->
+    <aside class="bench-pane">
+
+      <!-- 1. VISÃO COMPUTACIONAL ESTÉREO EM MALHA FECHADA -->
+      <section class="card">
+        <div class="card-hdr">
+          <span>📷 Visão Computacional (Malha Fechada)</span>
+          <span class="mono" id="lblVisFps" style="color:var(--green);">-- FPS</span>
+        </div>
+
+        <img class="cam-preview" id="camPreview" src="/api/video" alt="Câmera Estéreo Simulada ao Vivo">
+
+        <div class="kpi-mini-grid">
+          <div class="kpi-mini">
+            <span>Bearing Câmera (cabo − yaw)</span>
+            <strong id="kpiVisBearing" style="color:var(--cyan);">0.0°</strong>
+          </div>
+          <div class="kpi-mini">
+            <span>Distância Filtrada (Kalman)</span>
+            <strong id="kpiVisDist" style="color:var(--green);">1.40 m</strong>
+          </div>
+        </div>
+
+        <div>
+          <div class="row">
+            <span>Ângulo Real do Cabo no Mundo:</span>
+            <span class="val" id="lblCableDeg">+25.0°</span>
+          </div>
+          <input type="range" id="slCableDeg" min="-90" max="90" step="1" value="25"
+                 oninput="lblCableDeg.innerText=(this.value>0?'+':'')+Number(this.value).toFixed(1)+'°'; setCfg('cable_world_deg', this.value)">
+          <div class="grid-4" style="margin-top:4px;">
+            <button class="btn" onclick="setCableDeg(-45)">-45°</button>
+            <button class="btn" onclick="setCableDeg(0)">0°</button>
+            <button class="btn" onclick="setCableDeg(30)">+30°</button>
+            <button class="btn" onclick="setCableDeg(65)">+65°</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="row">
+            <span>Distância Real do Cabo (D):</span>
+            <span class="val" id="lblCableDist">1.40 m</span>
+          </div>
+          <input type="range" id="slCableDist" min="0.5" max="3.5" step="0.05" value="1.40"
+                 oninput="lblCableDist.innerText=Number(this.value).toFixed(2)+' m'; setCfg('cable_dist_m', this.value)">
+        </div>
+
+        <div>
+          <div class="row" style="margin-bottom:4px;">
+            <span>Cenário Realista de Fundo:</span>
+            <label class="btn" style="padding:3px 7px; font-size:0.68rem; cursor:pointer;" title="Carregar qualquer foto real (.jpg/.png) como fundo da câmera">
+              📁 Foto Real
+              <input type="file" id="inpBgPhoto" accept="image/*" style="display:none;" onchange="uploadBgPhoto(this)">
+            </label>
+          </div>
+          <div class="grid-4">
+            <button class="btn primary" id="btnScVeg" onclick="setCfg('scene_mode','vegetation')">🌿 Mata</button>
+            <button class="btn" id="btnScAsp" onclick="setCfg('scene_mode','asphalt')">🛣️ Brita</button>
+            <button class="btn" id="btnScLab" onclick="setCfg('scene_mode','lab')">🏭 Piso</button>
+            <button class="btn" id="btnScCus" onclick="setCfg('scene_mode','custom')" disabled>🖼️ Foto</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="row">
+            <span>Ruído CMOS da Câmera:</span>
+            <span class="val" id="lblNoise">1.0×</span>
+          </div>
+          <input type="range" id="slNoise" min="0" max="3.0" step="0.2" value="1.0"
+                 oninput="lblNoise.innerText=Number(this.value).toFixed(1)+'×'; setCfg('noise_level', this.value)">
+        </div>
+
+        <div class="grid-2">
+          <button class="btn success" id="btnSendVis" onclick="toggleCfg('send_vision')">📡 Envio V: ON</button>
+          <button class="btn warn" onclick="simAction('spike')">⚡ Injetar Spike (-42px)</button>
+          <button class="btn primary" id="btnShadow" onclick="toggleCfg('shadow_enabled')">🌑 Sombras: ON</button>
+          <button class="btn primary" id="btnGlint" onclick="toggleCfg('specular_glint')">☀️ Brilho Cabo: ON</button>
+          <button class="btn" id="btnClouds" onclick="toggleCfg('dynamic_light')">☁️ Nuvens: OFF</button>
+          <button class="btn primary" id="btnMBlur" onclick="toggleCfg('motion_blur')">💨 Motion Blur: ON</button>
+          <button class="btn" id="btnBlob" onclick="toggleCfg('blob_enabled')">⚫ Mancha: OFF</button>
+          <button class="btn" id="btnOcclude" onclick="toggleCfg('occluded')">🙈 Oclusão: OFF</button>
+          <button class="btn" id="btnOpenCV" onclick="toggleCfg('use_real_opencv')" style="grid-column:1 / -1;">🔬 OpenCV Real</button>
+        </div>
+      </section>
+
+      <!-- 2. TESTE DO WATCHDOG DA POLIA & SIMULADOR DE REDE -->
+      <section class="card">
+        <div class="card-hdr">
+          <span>⏱️ Watchdog da Polia & Rede HTTP</span>
+          <span class="mono" id="lblPoliaState" style="color:var(--amber);">PARADO</span>
+        </div>
+
+        <div class="row">
+          <span>Idade do último keepalive:</span>
+          <span class="val" id="lblWdAge">0 / 600 ms</span>
+        </div>
+        <div class="wd-bar-bg">
+          <div class="wd-bar-fill" id="wdBarFill"></div>
+        </div>
+
+        <div class="kpi-mini-grid">
+          <div class="kpi-mini">
+            <span>Desarmes do Watchdog</span>
+            <strong id="kpiWdTrips" style="color:var(--green);">0</strong>
+          </div>
+          <div class="kpi-mini">
+            <span>Último Δt / Delay HTTP</span>
+            <strong id="kpiWdDt">0 ms / 0 ms</strong>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <button class="btn success" id="btnWd600" onclick="setCfg('watchdog_timeout_ms', 600)">600 ms (Novo)</button>
+          <button class="btn" id="btnWd250" onclick="setCfg('watchdog_timeout_ms', 250)">250 ms (Antigo)</button>
+          <button class="btn" onclick="simAction('reset_trips')">Zerar Cont.</button>
+        </div>
+
+        <div>
+          <div class="row">
+            <span>Latência Base HTTP (/api/cmd):</span>
+            <span class="val" id="lblNetLat">0 ms</span>
+          </div>
+          <input type="range" id="slNetLat" min="0" max="400" step="10" value="0"
+                 oninput="lblNetLat.innerText=this.value+' ms'; setCfg('net_latency_ms', this.value)">
+        </div>
+
+        <div>
+          <div class="row">
+            <span>Jitter Aleatório HTTP:</span>
+            <span class="val" id="lblNetJit">0 ms</span>
+          </div>
+          <input type="range" id="slNetJit" min="0" max="450" step="10" value="0"
+                 oninput="lblNetJit.innerText=this.value+' ms'; setCfg('net_jitter_ms', this.value)">
+        </div>
+
+        <button class="btn" id="btnDropLink" onclick="toggleCfg('net_drop_link')">🔌 Queda de Link HTTP: OFF</button>
+      </section>
+
+      <!-- 3. PERTURBAÇÕES FÍSICAS & HARDWARE VIRTUAL -->
+      <section class="card">
+        <div class="card-hdr">
+          <span>🌬️ Perturbações & Hardware Virtual</span>
+          <span class="mono" id="lblCorteBadge" style="color:var(--muted);">PB3: 0°</span>
+        </div>
+
+        <div class="grid-3">
+          <button class="btn" onclick="simAction('gust_px')">💨 Rajada +X</button>
+          <button class="btn" onclick="simAction('gust_nx')">💨 Rajada -X</button>
+          <button class="btn" onclick="simAction('gust_py')">💨 Rajada +Y</button>
+        </div>
+        <div class="grid-3">
+          <button class="btn" onclick="simAction('torque_pos')">🌀 Torque +Yaw</button>
+          <button class="btn" onclick="simAction('torque_neg')">🌀 Torque -Yaw</button>
+          <button class="btn" id="btnMpuFault" onclick="toggleCfg('mpu_falhou')">⚠️ Falha MPU</button>
+        </div>
+
+        <div>
+          <div class="row">
+            <span>Tensão Base Bateria 3S:</span>
+            <span class="val" id="lblBattBase">12.38 V</span>
+          </div>
+          <input type="range" id="slBattBase" min="9.8" max="12.6" step="0.05" value="12.38"
+                 oninput="lblBattBase.innerText=Number(this.value).toFixed(2)+' V'; setCfg('v_batt_base', this.value)">
+        </div>
+      </section>
+
+      <!-- 4. MONITOR SERIAL AO VIVO -->
+      <section class="card">
+        <div class="card-hdr">
+          <span>🖥️ Monitor Serial (STM32 Virtual)</span>
+          <span class="mono" id="lblYawComp" style="color:var(--cyan);">ψ=0.0° → 0.0°</span>
+        </div>
+        <div class="log-box" id="serialLog">Conectando à bancada virtual...</div>
+      </section>
+
+    </aside>
+  </div>
+
+  <script>
+    let lastState = null;
+
+    function loadSupervisorio(url, isUniRC) {
+      document.getElementById("supFrame").src = url;
+      document.getElementById("lnkOpenTab").href = url;
+      document.getElementById("btnViewUniRC").className = isUniRC ? "btn primary" : "btn";
+      document.getElementById("btnViewDesktop").className = !isUniRC ? "btn primary" : "btn";
+    }
+
+    async function setCfg(key, value) {
+      try {
+        const res = await fetch(`/api/sim/config?${encodeURIComponent(key)}=${encodeURIComponent(value)}`, { cache: "no-store" });
+        if (res.ok) applyState(await res.json());
+      } catch (e) {}
+    }
+
+    async function simAction(act) {
+      try {
+        const res = await fetch(`/api/sim/action?a=${encodeURIComponent(act)}`, { cache: "no-store" });
+        if (res.ok) applyState(await res.json());
+      } catch (e) {}
+    }
+
+    function setCableDeg(deg) {
+      document.getElementById("slCableDeg").value = deg;
+      document.getElementById("lblCableDeg").innerText = (deg > 0 ? "+" : "") + deg.toFixed(1) + "°";
+      setCfg("cable_world_deg", deg);
+    }
+
+    async function uploadBgPhoto(input) {
+      if (!input.files || !input.files[0]) return;
+      try {
+        const buf = await input.files[0].arrayBuffer();
+        const res = await fetch("/api/sim/background", {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: buf,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.state) applyState(data.state);
+        }
+      } catch (e) {}
+      input.value = "";
+    }
+
+    function toggleCfg(key) {
+      if (!lastState) return;
+      let cur = false;
+      if (key in lastState.vision) cur = Boolean(lastState.vision[key]);
+      else if (key === "net_drop_link") cur = Boolean(lastState.net.drop_link);
+      else if (key === "mpu_falhou") cur = Boolean(lastState.stm.mpu_falhou);
+      setCfg(key, !cur);
+    }
+
+    function applyState(st) {
+      lastState = st;
+      const stm = st.stm;
+      const vis = st.vision;
+      const net = st.net;
+
+      // Top pills
+      const pEng = document.getElementById("pillEngine");
+      pEng.innerText = vis.engine;
+      pEng.className = vis.has_opencv && vis.use_real_opencv ? "pill ok" : "pill warn";
+
+      const pHead = document.getElementById("pillHeadMode");
+      const hm = stm.heading_mode;
+      pHead.innerText = hm === "manual" ? "Heading: MANUAL (H2)" : (hm === "vision" ? "Heading: VISÃO (H1)" : "Heading: OFF (H0)");
+      pHead.className = hm === "manual" ? "pill warn" : (hm === "vision" ? "pill ok" : "pill");
+
+      // Vision section
+      document.getElementById("lblVisFps").innerText = `${vis.fps.toFixed(1)} FPS`;
+      document.getElementById("kpiVisBearing").innerText = vis.detected
+        ? `${vis.meas_bearing_deg >= 0 ? "+" : ""}${vis.meas_bearing_deg.toFixed(1)}° (real ${vis.true_bearing_deg >= 0 ? "+" : ""}${vis.true_bearing_deg.toFixed(1)}°)`
+        : "SEM DETECÇÃO";
+      document.getElementById("kpiVisDist").innerText = vis.meas_dist_m > 0
+        ? `${vis.meas_dist_m.toFixed(2)} m (d=${vis.filt_disp_px.toFixed(1)}px)`
+        : "—";
+
+      const btnSV = document.getElementById("btnSendVis");
+      btnSV.innerText = vis.send_vision ? "📡 Envio V: ON" : "📡 Envio V: OFF";
+      btnSV.className = vis.send_vision ? "btn success" : "btn";
+
+      const btnSh = document.getElementById("btnShadow");
+      btnSh.innerText = vis.shadow_enabled ? "🌑 Sombras: ON" : "🌑 Sombras: OFF";
+      btnSh.className = vis.shadow_enabled ? "btn primary" : "btn";
+
+      const btnGl = document.getElementById("btnGlint");
+      if (btnGl) {
+        btnGl.innerText = vis.specular_glint ? "☀️ Brilho Cabo: ON" : "☀️ Brilho Cabo: OFF";
+        btnGl.className = vis.specular_glint ? "btn primary" : "btn";
+      }
+      const btnCl = document.getElementById("btnClouds");
+      if (btnCl) {
+        btnCl.innerText = vis.dynamic_light ? "☁️ Nuvens: ON" : "☁️ Nuvens: OFF";
+        btnCl.className = vis.dynamic_light ? "btn warn" : "btn";
+      }
+      const btnMb = document.getElementById("btnMBlur");
+      if (btnMb) {
+        btnMb.innerText = vis.motion_blur ? "💨 Motion Blur: ON" : "💨 Motion Blur: OFF";
+        btnMb.className = vis.motion_blur ? "btn primary" : "btn";
+      }
+
+      const btnBl = document.getElementById("btnBlob");
+      btnBl.innerText = vis.blob_enabled ? "⚫ Mancha: ON" : "⚫ Mancha: OFF";
+      btnBl.className = vis.blob_enabled ? "btn primary" : "btn";
+
+      const sc = vis.scene_mode || "vegetation";
+      const mapSc = { vegetation: "btnScVeg", asphalt: "btnScAsp", lab: "btnScLab", custom: "btnScCus" };
+      for (const [k, id] of Object.entries(mapSc)) {
+        const el = document.getElementById(id);
+        if (el) {
+          el.className = sc === k ? "btn primary" : "btn";
+          if (k === "custom") el.disabled = !vis.has_custom_bg;
+        }
+      }
+
+      const btnOc = document.getElementById("btnOcclude");
+      btnOc.innerText = vis.occluded ? "🙈 Oclusão: ATIVA" : "🙈 Oclusão: OFF";
+      btnOc.className = vis.occluded ? "btn danger" : "btn";
+
+      const btnCV = document.getElementById("btnOpenCV");
+      btnCV.disabled = !vis.has_opencv;
+      btnCV.innerText = !vis.has_opencv ? "🔬 Sem OpenCV" : (vis.use_real_opencv ? "🔬 OpenCV Real: ON" : "🔬 OpenCV Real: OFF");
+      btnCV.className = (vis.has_opencv && vis.use_real_opencv) ? "btn success" : "btn";
+
+      // Watchdog section
+      const polLbl = document.getElementById("lblPoliaState");
+      if (stm.polia_em_movimento) {
+        polLbl.innerText = stm.polia_sentido < 0 ? "ABRINDO ('a')" : "FECHANDO ('d')";
+        polLbl.style.color = stm.polia_sentido < 0 ? "var(--cyan)" : "var(--green)";
+      } else {
+        polLbl.innerText = "PARADO";
+        polLbl.style.color = "var(--amber)";
+      }
+
+      const age = stm.watchdog_age_ms;
+      const lim = stm.watchdog_timeout_ms;
+      document.getElementById("lblWdAge").innerText = `${age.toFixed(0)} / ${lim.toFixed(0)} ms`;
+      const pct = Math.min(100, (age / Math.max(lim, 1)) * 100);
+      const bar = document.getElementById("wdBarFill");
+      bar.style.width = `${pct.toFixed(1)}%`;
+      bar.style.background = pct > 75 ? "var(--red)" : (pct > 45 ? "var(--amber)" : "var(--green)");
+
+      const elTrips = document.getElementById("kpiWdTrips");
+      elTrips.innerText = `${stm.watchdog_trips} (${stm.polia_rx_count} keepalives)`;
+      elTrips.style.color = stm.watchdog_trips > 0 ? "var(--red)" : "var(--green)";
+      document.getElementById("kpiWdDt").innerText = `${stm.polia_last_dt_ms.toFixed(0)} ms / ${net.last_delay_ms.toFixed(0)} ms`;
+
+      document.getElementById("btnWd600").className = lim >= 500 ? "btn success" : "btn";
+      document.getElementById("btnWd250").className = lim <= 300 ? "btn warn" : "btn";
+
+      const btnDrop = document.getElementById("btnDropLink");
+      btnDrop.innerText = net.drop_link ? `🔌 LINK CORTADO (${net.cmds_dropped} descart.)` : "🔌 Queda de Link HTTP: OFF";
+      btnDrop.className = net.drop_link ? "btn danger" : "btn";
+
+      // Hardware virtual
+      const bCorte = document.getElementById("lblCorteBadge");
+      bCorte.innerText = stm.corte_ativo ? "✂️ PB3: 180° ATIVO!" : "PB3: 0°";
+      bCorte.style.color = stm.corte_ativo ? "var(--red)" : "var(--muted)";
+
+      const btnMpu = document.getElementById("btnMpuFault");
+      btnMpu.innerText = stm.mpu_falhou ? "⚠️ MPU EM FALHA" : "⚠️ Falha MPU";
+      btnMpu.className = stm.mpu_falhou ? "btn danger" : "btn";
+
+      document.getElementById("lblYawComp").innerText = `ψ=${stm.yaw_deg.toFixed(1)}° → ${stm.desired_yaw.toFixed(1)}°`;
+
+      // Serial monitor
+      const logEl = document.getElementById("serialLog");
+      const wasBottom = (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 28;
+      logEl.innerHTML = (stm.cmd_log || []).map(item => {
+        const cls = item.tag.startsWith("RX") ? "log-rx" : (item.tag === "TX" ? "log-tx" : "log-sim");
+        return `<div class="log-line ${cls}">[${item.t.toFixed(1)}s ${item.tag}] ${item.msg}</div>`;
+      }).join("");
+      if (wasBottom) logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    async function pollState() {
+      try {
+        const res = await fetch("/api/sim/state", { cache: "no-store" });
+        if (res.ok) applyState(await res.json());
+      } catch (e) {}
+    }
+
+    setInterval(pollState, 120);
+    if (window.location.protocol === "file:") {
+      document.getElementById("supFrame").src = "../supervisorio_esfera.html";
+      document.getElementById("lnkOpenTab").href = "../supervisorio_esfera.html";
+      document.getElementById("pillEngine").innerText = "Execute server.py!";
+      document.getElementById("pillEngine").className = "pill err";
+      document.getElementById("serialLog").innerHTML =
+        "<div class='log-line log-sim'>⚠️ Para conectar o STM32 virtual e a visão ao vivo, inicie:</div>" +
+        "<div class='log-line log-rx'>  python simulador_bancada/server.py</div>" +
+        "<div class='log-line log-tx'>ou dê duplo-clique em iniciar_simulador.bat</div>";
+    } else {
+      pollState();
+    }
+  </script>
+</body>
+</html>

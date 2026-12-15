@@ -22,18 +22,18 @@ clahe = cv2.createCLAHE(
 )
 
 USE_ADAPTIVE_THRESHOLD = True
-ADAPTIVE_BLOCK_SIZE = 21         # Janela mais justa (era 51) para ignorar sombras largas
-ADAPTIVE_C = 10                  # Mais rigoroso (era 8) contra penumbras
+ADAPTIVE_BLOCK_SIZE = 65         # Média uniforme (MEAN_C) > diâmetro do cabo até D=0,55 m (evita ocar o centro)
+ADAPTIVE_C = 10                  # Rigoroso contra penumbras e folhas escuras de vegetação
 
 # --- FILTROS ANTI-SOMBRA (BLACK-HAT + ESPESSURA + VALE BILATERAL) ---
-BLACKHAT_KERNEL_BASE = 23        # Largura máxima do filtro Black-Hat na escala 1.0 (apaga sombras largas)
-BLACKHAT_MIN_PROMINENCE = 12     # Contraste mínimo (0..255) do cabo no Black-Hat
+BLACKHAT_KERNEL_BASE = 51        # Cobre cabos próximos (~16 px @ 50%) mantendo rejeição de sombras largas (>50 px)
+BLACKHAT_MIN_PROMINENCE = 15     # Contraste mínimo (0..255) no Black-Hat (suprime ruído de folhas e brita)
 MIN_ROPE_RADIUS_BASE = 1.1       # Meia-espessura mínima da corda (px)
-MAX_ROPE_RADIUS_BASE = 9.5       # Meia-espessura máxima da corda na escala 1.0 (px) — bloqueia manchas/sombras
+MAX_ROPE_RADIUS_BASE = 18.0      # Meia-espessura máxima da corda na escala 1.0 (cobre D=0,55..4 m sem perfurar o centro)
 VALLEY_MIN_BILATERAL_DIFF = 7.5  # Diferença mínima de brilho exigida nos DOIS lados da reta (elimina borda de sombra)
 
 MAX_CANDIDATE_LINES = 10
-MIN_LINE_LENGTH_FACTOR = 0.3
+MIN_LINE_LENGTH_FACTOR = 0.40    # Cabo atravessa a ROI (>=40% do raio); filtra fragmentos curtos de folhagem sem perder cabos próximos
 
 # Agrupamento de segmentos colineares da mesma crista central
 CLUSTER_ANGLE_TOL_DEG = 10.0
@@ -68,6 +68,20 @@ _prev_bearing_l = None
 _prev_bearing_r = None
 _last_valid_distance = -1.0
 
+_KERNEL_CACHE = {}
+_VALLEY_ALPHAS = np.linspace(0.08, 0.92, 16, dtype=np.float64)
+_VALLEY_OFF_R = np.array([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=np.float64)
+_VALLEY_OFF_C = np.array([-1.5, 0.0, 1.5], dtype=np.float64)
+
+
+def _get_kernel(shape, k):
+    key = (shape, k)
+    kern = _KERNEL_CACHE.get(key)
+    if kern is None:
+        kern = cv2.getStructuringElement(shape, (k, k))
+        _KERNEL_CACHE[key] = kern
+    return kern
+
 
 def _preprocessar_recorte(crop_bgr, scale=0.5):
     """
@@ -76,13 +90,18 @@ def _preprocessar_recorte(crop_bgr, scale=0.5):
     """
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
     enhanced = clahe.apply(gray)
-    blurred = cv2.GaussianBlur(enhanced, (5, 5), 0)
 
-    # 1. Filtro Black-Hat: destaca apenas estruturas escuras MAIS FINAS que k_bh.
-    # Sombras largas e paredes escuras desaparecem (ficam com valor ~0).
-    k_bh = max(9, int(round(BLACKHAT_KERNEL_BASE * max(scale, 0.35))) | 1)
-    kernel_bh = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bh, k_bh))
-    blackhat = cv2.morphologyEx(blurred, cv2.MORPH_BLACKHAT, kernel_bh)
+    # 0. Supressão de brilho especular solar no eixo de cabos metálicos (ACSR):
+    # Abertura morfológica 5x5 em tons de cinza ANTES do GaussianBlur apaga o filete
+    # fino de reflexo solar sem fundir folhas vizinhas na vegetação.
+    k_glint = 5 if scale >= 0.45 else 3
+    no_glint = cv2.morphologyEx(enhanced, cv2.MORPH_OPEN, _get_kernel(cv2.MORPH_ELLIPSE, k_glint))
+    blurred = cv2.GaussianBlur(no_glint, (5, 5), 0)
+
+    # 1. Filtro Black-Hat com kernel retangular separável (~14x mais rápido que elipse no OpenCV):
+    # destaca apenas estruturas escuras MAIS FINAS que k_bh; sombras largas desaparecem.
+    k_bh = max(13, int(round(BLACKHAT_KERNEL_BASE * max(scale, 0.35))) | 1)
+    blackhat = cv2.morphologyEx(blurred, cv2.MORPH_BLACKHAT, _get_kernel(cv2.MORPH_RECT, k_bh))
 
     _, mask_bh = cv2.threshold(
         blackhat,
@@ -91,16 +110,16 @@ def _preprocessar_recorte(crop_bgr, scale=0.5):
         cv2.THRESH_BINARY
     )
 
-    # 2. Threshold adaptativo de janela curta (rejeita gradientes lentos de penumbra)
+    # 2. Threshold adaptativo de média uniforme (evita ocar o centro de cabos próximos)
     if USE_ADAPTIVE_THRESHOLD:
-        block_size = max(11, int(round(ADAPTIVE_BLOCK_SIZE * max(scale, 0.5))) | 1)
+        block_size = max(15, int(round(ADAPTIVE_BLOCK_SIZE * max(scale, 0.45))) | 1)
         block_size = min(block_size, min(crop_bgr.shape[:2]) // 2 * 2 - 1)
         block_size = max(block_size, 3)
 
         bin_adapt = cv2.adaptiveThreshold(
             blurred,
             255,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.ADAPTIVE_THRESH_MEAN_C,
             cv2.THRESH_BINARY_INV,
             block_size,
             ADAPTIVE_C
@@ -110,8 +129,8 @@ def _preprocessar_recorte(crop_bgr, scale=0.5):
     else:
         bin_crop = mask_bh
 
-    # Remove ruídos puntiformes isolados e fecha micro-falhas na corda
-    kernel_clean = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    # Limpeza morfológica compacta (3x3 separável): apaga pontos isolados sem fundir manchas
+    kernel_clean = _get_kernel(cv2.MORPH_RECT, 3)
     bin_crop = cv2.morphologyEx(bin_crop, cv2.MORPH_OPEN, kernel_clean)
     bin_crop = cv2.morphologyEx(bin_crop, cv2.MORPH_CLOSE, kernel_clean)
 
@@ -259,13 +278,15 @@ def _construir_candidata_de_segmento(x1, y1, x2, y2, score_weight=None):
     if length < 1e-6:
         return None
 
-    p1 = np.array([x1, y1, 1.0], dtype=np.float64)
-    p2 = np.array([x2, y2, 1.0], dtype=np.float64)
-    line = np.cross(p1, p2)
-    norm = np.hypot(line[0], line[1])
+    # Produto vetorial analítico (p1 x p2) em float puro: ~50x mais rápido que np.cross em 3 elementos
+    la = float(y1 - y2)
+    lb = float(x2 - x1)
+    lc = float(x1 * y2 - x2 * y1)
+    norm = float(np.hypot(la, lb))
     if norm < 1e-9:
         return None
-    line /= norm
+    inv_n = 1.0 / norm
+    line = np.array([la * inv_n, lb * inv_n, lc * inv_n], dtype=np.float64)
 
     return {
         "segment": (int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))),
@@ -295,85 +316,124 @@ def _validar_vale_bilateral(cand, gray_crop, dist_crop, x0_off, y0_off, max_rope
     ny = dx / length
 
     ch, cw = gray_crop.shape[:2]
-    alphas = np.linspace(0.12, 0.88, 12)
+    cx_s = (x1 + _VALLEY_ALPHAS * dx) - x0_off
+    cy_s = (y1 + _VALLEY_ALPHAS * dy) - y0_off
 
-    radii = []
-    for a in alphas:
-        px = int(round((x1 + a * dx) - x0_off))
-        py = int(round((y1 + a * dy) - y0_off))
-        if 0 <= py < ch and 0 <= px < cw:
-            d_val = float(dist_crop[py, px])
-            if d_val > 0.5:
-                radii.append(d_val)
+    px0 = np.rint(cx_s).astype(np.int32)
+    py0 = np.rint(cy_s).astype(np.int32)
+    in_b = (py0 >= 0) & (py0 < ch) & (px0 >= 0) & (px0 < cw)
+    valid_samples = int(np.count_nonzero(in_b))
+    if valid_samples == 0:
+        return False, 0.0
 
-    est_r = float(np.median(radii)) if radii else 3.0
+    # Verifica ±2 px na normal de forma vetorizada para tolerar curvatura/subpixel
+    cx_v = cx_s[in_b]
+    cy_v = cy_s[in_b]
+    ox = np.clip(np.rint(cx_v[:, None] + _VALLEY_OFF_R[None, :] * nx).astype(np.int32), 0, cw - 1)
+    oy = np.clip(np.rint(cy_v[:, None] + _VALLEY_OFF_R[None, :] * ny).astype(np.int32), 0, ch - 1)
+    best_d = np.max(dist_crop[oy, ox], axis=1)
+
+    hits_mask = best_d > 0.5
+    hits_on_cable = int(np.count_nonzero(hits_mask))
+    coverage = float(hits_on_cable / valid_samples)
+    # Rejeita alinhamentos esparsos de folhas/brita unidos apenas pelo maxLineGap
+    if valid_samples >= 6 and coverage < 0.48:
+        return False, 0.0
+
+    est_r = float(np.median(best_d[hits_mask])) if hits_on_cable > 0 else 3.0
     if est_r > max_rope_r:
         return False, 0.0
 
     step_n = float(np.clip(est_r + 4.5, 4.0, max_rope_r + 6.0))
 
-    diffs_left = []
-    diffs_right = []
+    lx = np.rint(cx_v + step_n * nx).astype(np.int32)
+    ly = np.rint(cy_v + step_n * ny).astype(np.int32)
+    rx = np.rint(cx_v - step_n * nx).astype(np.int32)
+    ry = np.rint(cy_v - step_n * ny).astype(np.int32)
 
-    for a in alphas:
-        cx_p = (x1 + a * dx) - x0_off
-        cy_p = (y1 + a * dy) - y0_off
+    lr_ok = (ly >= 0) & (ly < ch) & (lx >= 0) & (lx < cw) & (ry >= 0) & (ry < ch) & (rx >= 0) & (rx < cw)
+    if int(np.count_nonzero(lr_ok)) < 5:
+        return True, max(0.5, coverage)
 
-        ix, iy = int(round(cx_p)), int(round(cy_p))
-        lx, ly = int(round(cx_p + step_n * nx)), int(round(cy_p + step_n * ny))
-        rx, ry = int(round(cx_p - step_n * nx)), int(round(cy_p - step_n * ny))
+    cx_ok = cx_v[lr_ok]
+    cy_ok = cy_v[lr_ok]
+    ocx = np.clip(np.rint(cx_ok[:, None] + _VALLEY_OFF_C[None, :] * nx).astype(np.int32), 0, cw - 1)
+    ocy = np.clip(np.rint(cy_ok[:, None] + _VALLEY_OFF_C[None, :] * ny).astype(np.int32), 0, ch - 1)
+    # Mínimo em micro-faixa central (±1.5 px normal) para resistir a brilho especular solar
+    i_center = np.min(gray_crop[ocy, ocx], axis=1).astype(np.float32)
+    i_left = gray_crop[ly[lr_ok], lx[lr_ok]].astype(np.float32)
+    i_right = gray_crop[ry[lr_ok], rx[lr_ok]].astype(np.float32)
 
-        if (0 <= iy < ch and 0 <= ix < cw and
-                0 <= ly < ch and 0 <= lx < cw and
-                0 <= ry < ch and 0 <= rx < cw):
-            i_center = float(gray_crop[iy, ix])
-            i_left = float(gray_crop[ly, lx])
-            i_right = float(gray_crop[ry, rx])
-
-            diffs_left.append(i_left - i_center)
-            diffs_right.append(i_right - i_center)
-
-    if len(diffs_left) < 5:
-        return True, 1.0
-
-    med_left = float(np.median(diffs_left))
-    med_right = float(np.median(diffs_right))
+    med_left = float(np.median(i_left - i_center))
+    med_right = float(np.median(i_right - i_center))
 
     min_side_diff = min(med_left, med_right)
     if min_side_diff < VALLEY_MIN_BILATERAL_DIFF:
         return False, 0.0
 
-    contrast_boost = float(np.clip(1.0 + 0.02 * min_side_diff, 1.0, 1.6))
-    return True, contrast_boost
+    contrast_boost = float(np.clip(1.0 + 0.055 * min_side_diff, 1.0, 3.8))
+    return True, contrast_boost * (coverage ** 1.5)
 
 
 def _refinar_eixo_ponderado_por_crista(clusters, dist_crop, gray_crop, x0_off, y0_off, min_len, max_rope_r):
     refined = []
     ch, cw = dist_crop.shape[:2]
 
+    # Limita aos 10 clusters mais longos (top-5 entram no pareamento estéreo)
+    if len(clusters) > 10:
+        clusters = sorted(clusters, key=lambda cl: cl["total_len"], reverse=True)[:10]
+
+    pad = RIDGE_CORRIDOR_HALF_PX + 2
     for cl in clusters:
         items = cl["items"]
-        total_w = cl["total_len"]
 
-        corridor = np.zeros((ch, cw), dtype=np.uint8)
+        pts_local = []
         pts_ext = []
+        bx0, by0, bx1, by1 = cw, ch, 0, 0
         for it in items:
             x1, y1, x2, y2 = it["segment_subpx"]
             lx1, ly1 = int(round(x1 - x0_off)), int(round(y1 - y0_off))
             lx2, ly2 = int(round(x2 - x0_off)), int(round(y2 - y0_off))
-            cv2.line(corridor, (lx1, ly1), (lx2, ly2), 255, thickness=RIDGE_CORRIDOR_HALF_PX * 2)
+            pts_local.append((lx1, ly1, lx2, ly2))
             pts_ext.append((x1, y1))
             pts_ext.append((x2, y2))
+            if lx1 < bx0: bx0 = lx1
+            if lx2 < bx0: bx0 = lx2
+            if lx1 > bx1: bx1 = lx1
+            if lx2 > bx1: bx1 = lx2
+            if ly1 < by0: by0 = ly1
+            if ly2 < by0: by0 = ly2
+            if ly1 > by1: by1 = ly1
+            if ly2 > by1: by1 = ly2
 
-        valid_ridge_px = (corridor > 0) & (dist_crop >= MIN_ROPE_RADIUS_BASE) & (dist_crop <= max_rope_r)
-        ys_l, xs_l = np.nonzero(valid_ridge_px)
+        bx0 = max(0, bx0 - pad)
+        by0 = max(0, by0 - pad)
+        bx1 = min(cw, bx1 + pad + 1)
+        by1 = min(ch, by1 + pad + 1)
+
+        bw, bh = bx1 - bx0, by1 - by0
+        if bw > 0 and bh > 0:
+            corridor = np.zeros((bh, bw), dtype=np.uint8)
+            for lx1, ly1, lx2, ly2 in pts_local:
+                cv2.line(
+                    corridor,
+                    (lx1 - bx0, ly1 - by0),
+                    (lx2 - bx0, ly2 - by0),
+                    255,
+                    thickness=RIDGE_CORRIDOR_HALF_PX * 2
+                )
+            sub_dist = dist_crop[by0:by1, bx0:bx1]
+            valid_ridge_px = (corridor > 0) & (sub_dist >= MIN_ROPE_RADIUS_BASE) & (sub_dist <= max_rope_r)
+            ys_l, xs_l = np.nonzero(valid_ridge_px)
+        else:
+            ys_l = xs_l = np.empty(0, dtype=np.intp)
 
         if len(xs_l) >= 15:
-            d_clamped = np.clip(dist_crop[ys_l, xs_l].astype(np.float64), 1.0, max_rope_r)
-            weights = d_clamped ** 2
+            d_clamped = np.clip(sub_dist[ys_l, xs_l].astype(np.float64), 1.0, max_rope_r)
+            weights = d_clamped * d_clamped
             w_sum = float(np.sum(weights))
-            xs_g = xs_l.astype(np.float64) + x0_off
-            ys_g = ys_l.astype(np.float64) + y0_off
+            xs_g = xs_l.astype(np.float64) + (x0_off + bx0)
+            ys_g = ys_l.astype(np.float64) + (y0_off + by0)
 
             mx = float(np.sum(xs_g * weights) / w_sum)
             my = float(np.sum(ys_g * weights) / w_sum)
@@ -389,8 +449,12 @@ def _refinar_eixo_ponderado_por_crista(clusters, dist_crop, gray_crop, x0_off, y
             vy = float(np.sin(theta))
 
             proj_t = dx * vx + dy * vy
-            t_min = float(np.percentile(proj_t, 1.0))
-            t_max = float(np.percentile(proj_t, 99.0))
+            n_t = len(proj_t)
+            k_lo = max(0, int(0.01 * (n_t - 1)))
+            k_hi = min(n_t - 1, int(0.99 * (n_t - 1)))
+            part = np.partition(proj_t, (k_lo, k_hi))
+            t_min = float(part[k_lo])
+            t_max = float(part[k_hi])
         else:
             pts_arr = np.array(pts_ext, dtype=np.float64)
             mx, my = np.mean(pts_arr[:, 0]), np.mean(pts_arr[:, 1])
@@ -404,7 +468,9 @@ def _refinar_eixo_ponderado_por_crista(clusters, dist_crop, gray_crop, x0_off, y
         fx2 = mx + t_max * vx
         fy2 = my + t_max * vy
 
-        cand = _construir_candidata_de_segmento(fx1, fy1, fx2, fy2, score_weight=total_w)
+        # Usa o comprimento geométrico real do segmento refinado (evita inflar score
+        # quando HoughLinesP emite múltiplos segmentos sobrepostos na mesma junta/borda).
+        cand = _construir_candidata_de_segmento(fx1, fy1, fx2, fy2)
         if cand is None or cand["length"] < min_len:
             continue
 
@@ -421,7 +487,7 @@ def _refinar_eixo_ponderado_por_crista(clusters, dist_crop, gray_crop, x0_off, y
     return refined[:MAX_CANDIDATE_LINES]
 
 
-def detectar_candidatas(rect, cx, cy, roi_radius, max_gap=45, prev_bearing=None):
+def detectar_candidatas(rect, cx, cy, roi_radius, max_gap=42, prev_bearing=None):
     h, w = rect.shape[:2]
     scale_est = float(w) / 1280.0
 
@@ -482,13 +548,13 @@ def detectar_candidatas(rect, cx, cy, roi_radius, max_gap=45, prev_bearing=None)
         maxLineGap=max_gap
     )
 
-    if lines is None:
+    if lines is None or len(lines) == 0:
         detectar_candidatas.last_roi_meta = roi_meta
         return [], roi_bin_full, ridge_full
 
     raw_candidates = []
-    for item in lines:
-        lx1, ly1, lx2, ly2 = map(int, item[0])
+    for item in np.asarray(lines).reshape(-1, 4):
+        lx1, ly1, lx2, ly2 = map(int, item)
         cand = _construir_candidata_de_segmento(
             lx1 + x0, ly1 + y0, lx2 + x0, ly2 + y0
         )
@@ -583,18 +649,20 @@ def _centroide_subpixel_crista_1d(meta, y_global, x_est_global, half_win=SCANLIN
     if xb <= xa + 1:
         return None
 
-    profile = dist_crop[yl, xa:xb].astype(np.float64)
-    max_val = float(np.max(profile))
+    profile = dist_crop[yl, xa:xb]
+    max_val = float(profile.max())
     if max_val < 0.8:
         return None
 
-    weights = np.where(profile >= 0.4 * max_val, profile * profile, 0.0)
-    w_sum = float(np.sum(weights))
+    mask = profile >= (0.4 * max_val)
+    p_sel = profile[mask].astype(np.float64)
+    weights = p_sel * p_sel
+    w_sum = float(weights.sum())
     if w_sum <= 1e-6:
         return None
 
-    xs_local = np.arange(xa, xb, dtype=np.float64)
-    u_subpx_local = float(np.sum(xs_local * weights) / w_sum)
+    idxs = np.flatnonzero(mask) + xa
+    u_subpx_local = float(np.dot(idxs, weights) / w_sum)
     return float(x0 + u_subpx_local)
 
 
@@ -950,16 +1018,16 @@ def gerar_painel_subpixel_roi(
     x0, x1 = meta_l["x0"], meta_l["x1"]
     y0, y1 = meta_l["y0"], meta_l["y1"]
 
-    max_d = max(float(np.max(dist_crop)), 2.0)
-    dist_u8 = np.uint8(np.clip((dist_crop / max_d) * 255.0, 0, 255))
+    max_d = max(float(dist_crop.max()), 2.0)
+    dist_u8 = cv2.convertScaleAbs(dist_crop, alpha=255.0 / max_d)
     colormap = getattr(cv2, "COLORMAP_TURBO", cv2.COLORMAP_JET)
     color_crop = cv2.applyColorMap(dist_u8, colormap)
-    color_crop[(dist_crop < 0.5) | (circle_mask == 0)] = (22, 22, 22)
 
-    context_view = (rect_l * 0.35).astype(np.uint8)
+    context_view = cv2.convertScaleAbs(rect_l, alpha=0.35)
     roi_slice = context_view[y0:y1, x0:x1]
-    mask_bool = circle_mask > 0
-    roi_slice[mask_bool] = color_crop[mask_bool]
+    roi_slice[circle_mask > 0] = (22, 22, 22)
+    valid_mask = ((dist_crop >= 0.5) & (circle_mask > 0)).astype(np.uint8) * 255
+    cv2.copyTo(color_crop, valid_mask, roi_slice)
 
     cv2.circle(context_view, (cx, cy), roi_radius, (0, 255, 255), 2)
     if left_cand is not None:
@@ -1068,8 +1136,8 @@ def detectar_e_reconstruir(
     pares_validos = 0
 
     if left_candidates and right_candidates:
-        for left in left_candidates[:3]:
-            for right in right_candidates[:3]:
+        for left in left_candidates[:5]:
+            for right in right_candidates[:5]:
                 diff_ang = _diff_angular_180(left["bearing"], right["bearing"])
                 if diff_ang > 18.0:
                     continue
@@ -1084,31 +1152,45 @@ def detectar_e_reconstruir(
                     left, right, meta_l, meta_r, geometry
                 )
 
-                # 2. Estimador Secundário (para retas próximas a 90° horizontal): Correlação Subpixel
-                corr_dist, corr_disp = estimar_profundidade_correlacao_subpixel(
-                    left, meta_l, meta_r, geometry
-                )
+                # 2. Estimadores Secundários (lazy: só rodam se o estimador 1D principal falhar,
+                #    poupando dezenas de matchTemplate/lstsq por frame sem perda de acurácia)
+                corr_dist, corr_disp = (None, None)
+                plane_res = None
+                plane_sine = 0.0
+                if scan_disp is None:
+                    corr_dist, corr_disp = estimar_profundidade_correlacao_subpixel(
+                        left, meta_l, meta_r, geometry
+                    )
+                    if corr_disp is None:
+                        plane_res, _ = reconstruir_par(left, right, geometry)
+                        plane_sine = plane_res["plane_sine"] if plane_res is not None else 0.0
 
-                # 3. Interseção de Planos (para cálculo de plane_sine e reserva geométrica)
-                plane_res, _ = reconstruir_par(left, right, geometry)
-                plane_sine = plane_res["plane_sine"] if plane_res is not None else 0.0
-                if plane_sine == 0.0:
-                    p1 = plano_retroprojecao(left["line"], geometry["K1"], geometry["C1"])
-                    p2 = plano_retroprojecao(right["line"], geometry["K2"], geometry["C2"])
-                    if p1 is not None and p2 is not None:
-                        plane_sine = float(np.linalg.norm(np.cross(p1[0], p2[0])))
-
-                score = left["weight"] + right["weight"]
+                # Combina a força das duas vistas penalizando pares assimétricos (cabo grande + ruído pequeno)
+                # e exigindo coerência angular entre esquerda e direita.
+                w_l = float(left["weight"])
+                w_r = float(right["weight"])
+                pair_strength = 0.4 * (w_l + w_r) + 1.2 * float(np.sqrt(max(w_l * w_r, 0.0)))
+                ang_coherence = 1.0 / (1.0 + (diff_ang / 5.0) ** 2)
+                score = pair_strength * ang_coherence
 
                 # Seleciona a disparidade bruta do frame sem contaminar scan_disp com estimadores mais ruidosos
                 if scan_disp is not None:
                     frame_disp_raw = scan_disp
                     frame_std = scan_std if scan_std is not None else 0.4
                     raw_distance = scan_dist
+                    # Normaliza std pela inclinação da reta (retas próximas da horizontal amplificam jitter em X)
+                    eff_std = frame_std * max(abs(float(np.cos(np.radians(mean_angle)))), 0.35)
+                    disp_coherence = 1.0 / (1.0 + (eff_std / 4.5) ** 2)
+                    # Desempate suave a favor do cabo em primeiro plano (vs juntas de piso distantes)
+                    fg_boost = (1.0 + 0.30 / max(raw_distance, 0.70)) if raw_distance is not None else 1.0
+                    score *= 1.40 * disp_coherence * fg_boost
                 elif corr_disp is not None:
                     frame_disp_raw = corr_disp
                     frame_std = 0.9
                     raw_distance = corr_dist
+                    # Correlação 1D só tem peso cheio quando o cabo é quase horizontal (>72°);
+                    # caso contrário, se a crista 1D não casou, aplica penalidade para evitar falso positivo em pisos/folhas.
+                    score *= 1.05 if abs(mean_angle) > 72.0 else 0.55
                 elif plane_res is not None and plane_sine > 0.08:
                     # Converte a distância dos planos em disparidade equivalente para alimentar o Kalman
                     frame_disp_raw = (geometry["f_rect"] * geometry["baseline"]) / plane_res["distance"]

@@ -34,8 +34,8 @@ Todo o ecossistema opera em **paridade de modelo, ganhos e protocolo**:
 
 1. **Firmware STM32F4** (`firmware/main.cpp`) — controle em tempo real a 200 Hz e telemetria `TEL v3` a 25 Hz;
 2. **Computação de Bordo — Raspberry Pi 5** (`Raspberry/`) — visão estéreo com filtragem estatística, rádio RC, reset físico (GPIO18), persistência de calibração (`calib.json`) e ponte de rede HTTP/SSE/MJPEG + TCP;
-3. **Supervisório Web HTML** (`supervisorio_esfera.html` e `supervisorio_esfera_desktop.html`) — estação de operação offline para **UniRC 7 / Tablet** e **Desktop** com simulador RATTLE embarcado;
-4. **Simulador Python, Digital Twin e Host-Sim C++** (`main.py`, `twin/`, `wizard.py`, `firmware/host_sim/`) — simulação não-linear (RATTLE), visualização da esfera real sobreposta à simulada e validação automatizada do firmware real no PC.
+3. **Supervisório Web HTML** (`supervisorio_esfera.html` e `supervisorio_esfera_desktop.html`) — estação de operação offline para **UniRC 7 / Tablet** e **Desktop** com simulador RATTLE embarcado, **3 modos de Heading** (`OFF`, `VISÃO`, `MANUAL` com incrementos `±5/±10/±15°` e slider absoluto) e controle contínuo da polia via HTTP/1.1 Keep-Alive;
+4. **Bancada Virtual Completa, Digital Twin e Host-Sim C++** (`simulador_bancada/`, `main.py`, `twin/`, `wizard.py`, `firmware/host_sim/`) — bancada virtual integrada com câmeras sintéticas fotorrealistas rodando a pipeline OpenCV real, simulação não-linear (RATTLE), visualização da esfera real sobreposta à simulada e validação automatizada do firmware real no PC.
 
 ---
 
@@ -98,7 +98,7 @@ Os 3 conjuntos motor+hélice estão montados tangencialmente a um braço $r_p = 
 |---|---|---|
 | **Propulsores (ESCs)** | `PA0` (Motor A / BF · 0°), `PA15` (Motor B / AS · +120°), `PA1` (Motor C / TR · -120° CW) | PWM bidirecional 1050–1950 µs (neutro 1500 µs) |
 | **Barramento I2C1** | `PB9` (SDA), `PB8` (SCL) | MPU6050 (`0x68`) + Encoder magnético AS5600 |
-| **Polia (Ponte H1 BTS7960)** | `PB7` (EN_R), `PB10` (EN_L), `PB6` (RPWM), `PB5` (LPWM) | Watchdog deadman de **250 ms** |
+| **Polia (Ponte H1 BTS7960)** | `PB7` (EN_R), `PB10` (EN_L), `PB6` (RPWM), `PB5` (LPWM) | Watchdog deadman de **600 ms** (keepalive `120 ms`) |
 | **Pinça (Ponte H2 BTS7960)** | `PB12` (EN_R), `PB13` (EN_L), `PA7` (RPWM), `PB0` (LPWM) | Fins de curso `PB14` (topo) e `PB15` (base) |
 | **Sensores Auxiliares** | `PA5` / `PA6` (Sensor óptico de olhal LM393) | Detecção com debounce do olhal no mecanismo |
 | **Bateria 3S (Pixhawk 2)** | `PA3` (Tensão — ADC), `PA2` (Corrente — ADC) | Leitura a 25 Hz publicada nos campos 26–27 da `TEL` |
@@ -109,20 +109,50 @@ Os 3 conjuntos motor+hélice estão montados tangencialmente a um braço $r_p = 
 
 ## Visão Estéreo na Raspberry Pi 5
 
-O aplicativo de bordo (`Raspberry/main.py`) processa duas câmeras USB 720p (captura assíncrona em MJPG com reconexão automática e fallback transparente para modo mono) para medir o **bearing angular** ($\Delta\psi$) e a **distância estereoscópica $D$** até o cabo da linha de transmissão:
+O aplicativo de bordo (`Raspberry/main.py`) processa duas câmeras USB 720p em escala `640×360` (captura assíncrona em MJPG com reconexão automática e fallback transparente para modo mono) para medir o **bearing angular** ($\Delta\psi$) e a **distância estereoscópica $D$** até o cabo da linha de transmissão.
 
-1. **Retificação e Detecção:** aplica as matrizes calibradas (`Raspberry/Calibration/`) e localiza o cabo dentro da ROI circular central.
-2. **Filtragem Estatística no Espaço da Disparidade (`Raspberry/filtros_estatisticos.py`):** como $Z = (f_{\text{rect}} \cdot B) / d$ é hiperbólica em $d$, médias diretas em metros sofrem viés de cauda longa. Toda a filtragem opera sobre a disparidade $d$ em pixels em 5 camadas:
-   - **MAD global** (rejeição de outliers por mediana absoluta);
-   - **Consistência geométrica linear $d(y) = a\cdot y + b$** ao longo do cabo reto;
-   - **Média aparada** (percentis 20%–80%) para precisão subpixel;
-   - **Filtro de Hampel + Kalman 1D temporal** → precisão validada de **~10% abaixo de 1,5 m**.
-3. **Contrato Visão → STM32:** envia `V<bearing_graus> <D_m>` a cada quadro válido (tecla `v` liga/desliga o envio). Como as câmeras são solidárias à IMU, o *bearing* é o erro direto de apontamento, imune à deriva de yaw do giroscópio; o STM32 aplica compensação de latência e atualiza o setpoint por evento enquanto o dado estiver fresco (`< 500 ms`).
-4. **Rádio RC (`Raspberry/pwm_input.py`):** leitura direta dos canais PWM **CH12–CH16** (`w/s` pinça parando ao soltar, `a/d` polia repetindo a cada 100 ms para o watchdog, `p` anti-balanço).
+> **Documentação ilustrada etapa por etapa (Antes → Depois):** [docs/PIPELINE_VISAO.md](docs/PIPELINE_VISAO.md)
+
+### Pipeline de Detecção e Estimação (`Raspberry/camera_and_image_manipulation.py`)
+
+1. **Retificação com Convergência Digital (*Toe-In*):** aplica as matrizes calibradas (`Raspberry/Calibration/`) com convergência digital centrada em `2,20 m` e recorta a **ROI circular central** (`r = 150 px`).
+2. **Pré-Processamento Anti-Reflexo e Anti-Sombra:**
+   - `CLAHE` suave (`clipLimit = 1.4`) → **abertura morfológica `5×5` em tons de cinza** antes do `GaussianBlur 5×5`, apagando o filete de reflexo especular solar no eixo de cabos metálicos (ACSR) sem fundir folhas vizinhas;
+   - Interseção (`AND`) entre **Black-Hat separável** (`MORPH_RECT`, `k_base = 51`, `prominence ≥ 15`) e **Adaptive Threshold de média uniforme** (`ADAPTIVE_THRESH_MEAN_C`, `block_base = 65`, `C = 10`) — elimina sombras largas de torre/nuvem sem ocar o miolo de cabos próximos (`D ≤ 1,5 m`), seguido de limpeza morfológica compacta `3×3`.
+3. **Crista Central, Refinamento e Validação de Vale Bilateral:**
+   - `distanceTransform` com corte de meia-espessura máxima (`max_rope_r`) → extração de máximos locais da crista → `HoughLinesP` → agrupamento colinear de segmentos;
+   - PCA ponderado por $d^2$ restrito ao *bounding box* dos top 10 clusters mais longos (com `np.partition`) e validação vetorizada de **vale bilateral** (escuro no centro, mais claro nos dois lados perpendiculares, rejeitando degraus de sombra) + **cobertura mínima contínua** (`coverage ≥ 48%`) contra manchas isoladas de vegetação/brita.
+4. **Pareamento Estéreo Coerente e Profundidade 1D Subpixel:**
+   - Avalia os top `5×5` pares (esquerda × direita) pontuados por **força simétrica** ($\sqrt{w_L w_R}$), **coerência angular** ($\Delta\theta$), **coerência espacial da disparidade** normalizada pelo ângulo (`eff_std`) e desempate suave em primeiro plano (evitando casamentos falsos com guias ou juntas de piso);
+   - Centroide 1D subpixel ao longo de 30 scanlines; os estimadores secundários (correlação 1D subpixel para retas quase horizontais `|ângulo| > 72°` e interseção de planos) são executados de forma preguiçosa apenas quando o estimador principal 1D não fecha.
+5. **Filtragem Estatística no Espaço da Disparidade (`Raspberry/filtros_estatisticos.py`):** como $Z = (f_{\text{rect}} \cdot B) / d$ é hiperbólica em $d$, toda a filtragem opera sobre a disparidade $d$ em pixels em 5 camadas — **MAD global**, **consistência linear $d(y) = a\cdot y + b$**, **média aparada (20%–80%)**, **Hampel + Kalman 1D temporal** e **filtro circular de ângulo**.
+
+### Desempenho Validado da Pipeline (Benchmark 63 poses frias/cenário)
+
+| Cenário Realista (Nadir) | Detecção | Ângulo ≤ 4° (MAE) | Distância ≤ 15% (MAE) | Custo vs Pipeline Original |
+|---|:---:|:---:|:---:|:---:|
+| **Mata (`vegetation`)** | **100,0%** (63/63) | **98,4%** (`1,04°`) | **96,8%** (`4,5 cm`) | +11,2% |
+| **Brita / Subestação (`asphalt`)** | **100,0%** (63/63) | **100,0%** (`0,17°`) | **100,0%** (`1,6 cm`) | **−18,5%** |
+| **Piso de Concreto (`lab`)** | **100,0%** (63/63) | **100,0%** (`0,07°`) | **98,4%** (`3,1 cm`) | **−47,9%** |
+| **Média Geral (`detectar_e_reconstruir`)** | **100,0%** | **99,5%** | **98,4%** | **−23,4% mais rápida** (`−37,3%` no pré-proc.) |
+
+### Contrato Visão → STM32 e Rádio RC
+- **Visão → STM32:** envia `V<bearing_graus> <D_m>` a cada quadro válido (tecla `v` liga/desliga o envio). Como as câmeras são solidárias à IMU, o *bearing* é o erro direto de apontamento, imune à deriva de yaw do giroscópio; em modo **Heading VISÃO (`H1`)**, o STM32 aplica compensação de latência e atualiza o setpoint por evento enquanto o dado estiver fresco (`< 500 ms`). Em modo **Heading MANUAL (`H2`)**, o firmware ignora a visão no setpoint e segue comandos absolutos (`HA<graus>`) ou incrementais (`±5°/±10°/±15°`).
+- **Rádio RC (`Raspberry/pwm_input.py`):** leitura direta dos canais PWM **CH12–CH16** (`w/s` pinça parando ao soltar, `a/d` polia repetindo a cada 100 ms para o watchdog, `p` anti-balanço).
 
 ---
 
 ## Simulador, Digital Twin e Wizard de Motores
+
+### Bancada Virtual Completa (`simulador_bancada/`)
+
+Ambiente isolado para testar manualmente no navegador — sem hardware físico — **toda a cadeia real integrada**: STM32F4 virtual a 200 Hz (`sim_stm32.py`), câmeras estéreo sintéticas rodando a **pipeline OpenCV real** (`sim_vision.py` + `Raspberry/camera_and_image_manipulation.py`) sobre fundos aéreos fotorrealistas nadir (**Mata**, **Brita**, **Piso** ou **foto enviada pelo usuário**), e os supervisórios reais (`UniRC 7` e `Desktop 3D`) em HTTP/1.1 Keep-Alive + SSE + MJPEG (`server.py` + `painel.html`).
+
+```bash
+python simulador_bancada/server.py          # ou duplo-clique em simulador_bancada/iniciar_simulador.bat
+```
+
+Permite validar em tempo real os **3 modos de Heading** (`OFF`/`VISÃO`/`MANUAL`), o **watchdog da polia (`600 ms` vs `250 ms` com injeção de latência/jitter/queda HTTP)**, efeitos ópticos realistas (reflexo especular solar, sombras de torre/esfera, nuvens dinâmicas, *motion blur*, ruído CMOS, oclusão e *spikes* de disparidade) a **30+ FPS** de capacidade (travado em 15 FPS no stream). Guia detalhado em [simulador_bancada/README.md](simulador_bancada/README.md).
 
 ### Simulador Físico (Python)
 
@@ -188,8 +218,9 @@ O projeto adota uma **tabela única de comandos sem aliases**: cada ação do ST
 | Comando | Ação | Comando | Ação |
 |---|---|---|---|
 | `k` | **Parada geral** (malhas off, ESCs `1500 µs`, polia/pinça paradas) | `F` | **Corte de emergência** (servo `PB3` em 180° por 1 s) |
-| `p` | Liga / desliga **anti-balanço XY** | `y` | Liga / desliga **heading ($\psi$)** |
-| `w` / `s` / `x` | Pinça: subir / descer / parar | `a` / `d` / `c` | Polia: abrir / fechar / parar (watchdog `250 ms`) |
+| `p` | Liga / desliga **anti-balanço XY** | `y` | Liga / desliga **heading ($\psi$)** *(alterna OFF/VISÃO)* |
+| `H0` / `H1` / `H2` | Modo de heading: **OFF** / **VISÃO** / **MANUAL** | `HA<graus>` | Define setpoint absoluto de heading no modo **MANUAL** |
+| `w` / `s` / `x` | Pinça: subir / descer / parar | `a` / `d` / `c` | Polia: abrir / fechar / parar (watchdog `600 ms`) |
 | `z` / `Z` | Calibra MPU (recusa movimento / força) | `t` / `L<m>` | Mede $L$ pelo período / define $L$ (`0,5–6,0 m`) |
 | `<graus>` / `0` | Degrau relativo de heading / zera setpoint | `G<i> <v>` / `R` | Ajusta ganho `i` / lê todos os ganhos (`GAIN,...`) |
 | `V<b> <D> [ms]` | Entrada da visão (bearing, distância, idade) | `e` / `E0` / `E<v>` | Lê encoder AS5600 / zera voltas / define 100% |
@@ -201,7 +232,7 @@ O projeto adota uma **tabela única de comandos sem aliases**: cada ação do ST
 TEL,t_ms,yaw,bearing,yaw_des,rate_z,sx,sy,wx,wy,pwm_a,pwm_b,pwm_c,L,D,flags,F_cmd_x,F_cmd_y,Tz,vhat_x,vhat_y,enc_ok,enc_voltas,enc_pct,enc_estado,v_batt,i_batt
 ```
 
-- **Bitmask `flags`:** `1` yaw on · `2` anti-balanço on · `4` calib OK · `8` visão fresca · `16` wizard ativo · `32` falha MPU · `64` repouso no prumo · `128` yaw no alvo · `256` `vel_mode 1` · `512` `vel_mode 2` · `1024` pinça subindo · `2048` pinça descendo · `4096` fim de curso topo · `8192` fim de curso base.
+- **Bitmask `flags`:** `1` yaw on · `2` anti-balanço on · `4` calib OK · `8` visão fresca · `16` wizard ativo · `32` falha MPU · `64` repouso no prumo · `128` yaw no alvo · `256` `vel_mode 1` · `512` `vel_mode 2` · `1024` pinça subindo · `2048` pinça descendo · `4096` fim de curso topo · `8192` fim de curso base · `16384` heading em modo **MANUAL** (`H2`).
 
 ---
 
@@ -227,6 +258,10 @@ GD70-Controle-de-esfera/
 ├── supervisorio_esfera.html             # Supervisório Web padrão (layout UniRC 7 sem 3D, offline)
 ├── supervisorio_esfera_desktop.html     # Supervisório Desktop completo (Cena 3D + 4 gráficos)
 ├── supervisorio_esfera_unirc7_sem_3d.html # Espelho dedicado UniRC 7 servido pela bridge.py
+├── simulador_bancada/                   # Bancada virtual isolada (STM32 virtual + OpenCV real + fundos nadir)
+│   ├── server.py / painel.html          # Servidor HTTP/SSE/MJPEG/TCP e painel interativo de bancada
+│   ├── sim_stm32.py / sim_vision.py     # Física 200 Hz + síntese estéreo fotorrealista SIMD (30+ FPS)
+│   └── backgrounds/                     # Texturas aéreas nadir (vegetation.jpg, asphalt.jpg, lab.jpg)
 ├── twin/                                # Digital Twin Python (protocol.py, transport, simstm, window)
 ├── simulation.py / actuators.py         # Planta física (RATTLE + linear) e modelo quadrático por motor
 ├── controller.py / pid_controller.py    # Controladores Python em paridade com o firmware
@@ -235,8 +270,9 @@ GD70-Controle-de-esfera/
 ├── docs/
 │   ├── BRINGUP.md                       # Guia passo a passo de bancada (Etapas 0 a 8)
 │   ├── COMANDOS.md                      # Tabela única oficial de comandos, teclas e ganhos
+│   ├── PIPELINE_VISAO.md                # Explicação visual passo a passo (Antes → Depois) da visão estéreo
 │   ├── guia_esfera.pdf                  # Manual técnico compilado em PDF
-│   └── images/                          # Ilustrações, diagramas e prints das interfaces HTML
+│   └── images/                          # Ilustrações, diagramas, etapas de visão e prints das interfaces HTML
 └── AUDITORIA_CONTROLE.md                # Auditoria completa de controle e decisões técnicas (SC-xx)
 ```
 
