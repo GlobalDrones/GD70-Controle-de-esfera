@@ -311,6 +311,13 @@ class BenchHub:
                     self._send_json({"line": hub.last_line, "connected": bool(hub.last_line)})
                     return
 
+                if path == "/api/record":
+                    params = parse_qs(parsed.query)
+                    action = params.get("action", ["status"])[0].strip().lower()
+                    label = params.get("label", [""])[0].strip()
+                    self._send_json(hub.vision.handle_record_action(action, label))
+                    return
+
                 if path == "/api/cmd":
                     params = parse_qs(parsed.query)
                     cmd = params.get("c", [""])[0].strip()

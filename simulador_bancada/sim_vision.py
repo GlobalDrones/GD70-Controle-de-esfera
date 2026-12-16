@@ -237,9 +237,16 @@ class VirtualStereoVision:
 
         # Geometria real OpenCV (se disponível)
         self._cv_geometry = None
+        self.recorder = None
         if _HAS_CV2:
             self._init_opencv_geometry()
             self._init_realistic_assets()
+            try:
+                from raw_recorder import RawCameraRecorder
+                rec_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gravacoes")
+                self.recorder = RawCameraRecorder(base_dir=rec_dir, nominal_fps=15.0)
+            except Exception:
+                self.recorder = None
 
     def _init_realistic_assets(self) -> None:
         """Pré-gera vinheta óptica, malha de sombra 1/4, pool de ruído CMOS e texturas 1280x1280."""
@@ -400,6 +407,19 @@ class VirtualStereoVision:
         if self._thread is not None:
             self._thread.join(timeout=1.5)
             self._thread = None
+        if self.recorder is not None:
+            self.recorder.stop()
+
+    def handle_record_action(self, action: str = "status", label: str = "") -> dict:
+        if self.recorder is None:
+            return {"available": False, "recording": False, "error": "OpenCV indisponível para gravação."}
+        if action == "start":
+            return self.recorder.start(label=label or self.scene_mode)
+        if action == "stop":
+            return self.recorder.stop()
+        if action == "toggle":
+            return self.recorder.toggle()
+        return self.recorder.get_status()
 
     def inject_spike(self, frames: int = 2) -> None:
         with self._lock:
@@ -635,14 +655,16 @@ class VirtualStereoVision:
         td["swing_ativo"] = 1 if st.get("anti_balanco_ativo") else 0
         td["D"] = st.get("vision_D", -1.0)
 
+        # Grava apenas a entrada crua das câmeras virtuais (antes de qualquer detecção/overlay)
+        if self.recorder is not None and self.recorder.is_recording:
+            self.recorder.submit(rect_l, rect_r, telemetry=td)
+
         recon, roi_bin_l, roi_bin_r, _, _ = _rasp_cv.detectar_e_reconstruir(
             rect_l, rect_r, self._cv_geometry, cx, cy, roi_radius, 0.5
         )
 
         vis_l = rect_l
         vis_r = rect_r
-        bin_l = cv2.cvtColor(roi_bin_l, cv2.COLOR_GRAY2BGR)
-        bin_r = cv2.cvtColor(roi_bin_r, cv2.COLOR_GRAY2BGR)
 
         b_out, d_out, ok = None, -1.0, False
         if recon is not None:
@@ -653,21 +675,31 @@ class VirtualStereoVision:
             self.filt_disp_px = float(recon.get("filtered_disp") or 0.0)
             _rasp_cv.desenhar_segmento(vis_l, recon["left"], (0, 255, 0), 3)
             _rasp_cv.desenhar_segmento(vis_r, recon["right"], (0, 255, 0), 3)
-            _rasp_cv.desenhar_segmento(bin_l, recon["left"], (0, 255, 0), 3)
-            _rasp_cv.desenhar_segmento(bin_r, recon["right"], (0, 255, 0), 3)
             stats_str = f"SIM OPENCV [{scene_mode.upper()}] | D: {d_out:.2f}m | Bearing: {b_out:+.1f} deg"
             stats_col = (0, 255, 0)
         else:
             stats_str = f"SIM OPENCV [{scene_mode.upper()}] | SEM LINHA"
             stats_col = (0, 180, 255)
 
-        for img in (vis_l, vis_r, bin_l, bin_r):
+        for img in (vis_l, vis_r):
             cv2.circle(img, (cx, cy), roi_radius, (0, 255, 255), 1)
         row1 = cv2.hconcat([vis_l, vis_r])
-        row2 = cv2.hconcat([bin_l, bin_r])
-        row3 = getattr(_rasp_cv.detectar_e_reconstruir, "last_sgbm_panel", np.zeros((h, w * 2, 3), dtype=np.uint8))
-        grid = cv2.vconcat([row1, row2, row3])
+        row2 = getattr(_rasp_cv.detectar_e_reconstruir, "last_sgbm_panel", np.zeros((h, w * 2, 3), dtype=np.uint8))
+        cv2.line(row1, (w, 0), (w, h), (90, 90, 90), 2)
+        cv2.line(row2, (0, 0), (w * 2, 0), (90, 90, 90), 2)
+        grid = cv2.vconcat([row1, row2])
         _rasp_cv.draw_mini_hud(grid, self.fps, stats_str, stats_col, send_v)
+
+        if self.recorder is not None and self.recorder.is_recording:
+            rec_st = self.recorder.get_status()
+            dur_i = int(rec_st.get("duration_s", 0.0))
+            rec_txt = f"REC RAW {dur_i // 60:02d}:{dur_i % 60:02d}"
+            dw = grid.shape[1]
+            cv2.rectangle(grid, (dw - 172, 8), (dw - 10, 36), (18, 18, 80), -1)
+            cv2.rectangle(grid, (dw - 172, 8), (dw - 10, 36), (40, 40, 235), 1)
+            if int(time.monotonic() * 2) % 2 == 0:
+                cv2.circle(grid, (dw - 156, 22), 5, (30, 30, 255), -1)
+            cv2.putText(grid, rec_txt, (dw - 144, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2)
 
         # Redimensiona com INTER_LINEAR (3x mais rápido que INTER_AREA) para stream MJPEG fluido
         grid_small = cv2.resize(grid, (960, int(grid.shape[0] * 960 / grid.shape[1])), interpolation=cv2.INTER_LINEAR)

@@ -13,3 +13,5 @@ Thumbs.db
 .pio/
 *.elf
 *.bin
+Raspberry/gravacoes/
+simulador_bancada/gravacoes/

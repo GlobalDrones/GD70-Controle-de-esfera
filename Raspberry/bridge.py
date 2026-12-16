@@ -115,6 +115,35 @@ def _make_http_handler(bridge):
                 self.wfile.write(body)
                 return
 
+            if parsed.path == "/api/record":
+                params = parse_qs(parsed.query)
+                action = params.get("action", ["status"])[0].strip().lower()
+                label = params.get("label", [""])[0].strip()
+                if bridge.on_record_action is not None:
+                    try:
+                        status_obj = bridge.on_record_action(action, label)
+                    except Exception as exc:
+                        status_obj = {
+                            "available": False,
+                            "recording": False,
+                            "error": str(exc),
+                        }
+                else:
+                    status_obj = {
+                        "available": False,
+                        "recording": False,
+                        "error": "Gravador RAW não inicializado neste processo.",
+                    }
+                body = json.dumps(status_obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             if parsed.path == "/api/cmd":
                 params = parse_qs(parsed.query)
                 cmd = params.get("c", [""])[0].strip()
@@ -217,6 +246,9 @@ class Bridge:
         self.last_frame_jpeg = None
         self._frame_lock = threading.Lock()
         self._frame_id = 0
+
+        # Callback opcional para gravação RAW das câmeras (GET /api/record)
+        self.on_record_action = None
 
     def update_frame(self, frame_bgr_or_jpeg, quality: int = 70) -> None:
         """Atualiza o último quadro da câmera para streaming HTTP/MJPEG."""

@@ -4,6 +4,7 @@ from camera_and_image_manipulation import *
 from configs import *
 from pwm_input import iniciar_pwm_control
 from calibration_manager import CalibrationManager
+from raw_recorder import RawCameraRecorder
 
 # Teclas que vao diretamente para o STM32.
 TECLAS_STM = set("wsxadcekypzt0F")
@@ -129,6 +130,32 @@ def main():
 
         sys.exit(1)
 
+    # -----------------------------------------------------------------------
+    # Gravador assíncrono das câmeras cruas (RAW, sem retificação nem HUD)
+    # -----------------------------------------------------------------------
+    rec_dir = os.environ.get("ESFERA_REC_DIR") or None
+    auto_rec = os.environ.get("ESFERA_AUTO_REC", "0").strip().lower() in ("1", "true", "yes", "on")
+    for idx_arg, arg in enumerate(sys.argv[1:]):
+        if arg == "--rec":
+            auto_rec = True
+        elif arg == "--rec-dir" and (idx_arg + 2) < len(sys.argv):
+            rec_dir = sys.argv[idx_arg + 2]
+
+    recorder = RawCameraRecorder(base_dir=rec_dir, nominal_fps=20.0)
+
+    def _handle_record_action(action: str, label: str = "") -> dict:
+        if action == "start":
+            return recorder.start(label=label)
+        if action == "stop":
+            return recorder.stop()
+        if action == "toggle":
+            return recorder.toggle()
+        return recorder.get_status()
+
+    bridge.on_record_action = _handle_record_action
+    if auto_rec:
+        recorder.start(label="auto")
+
     print("[OK] Loop de tempo real iniciado!")
 
     # -----------------------------------------------------------------------
@@ -193,6 +220,10 @@ def main():
             if f0 is None:
                 time.sleep(0.005)
                 continue
+
+            # Grava apenas a entrada crua da câmera (antes de resize/detecção/overlays)
+            if recorder.is_recording:
+                recorder.submit(f0, None, telemetry=telemetria_dados)
 
             escala = SCALES[scale_key]
 
@@ -309,7 +340,7 @@ def main():
             ])
 
         # =====================================================================
-        # MODO ESTEREO: GRID 3 LINHAS (CAM1/CAM2 | BIN1/BIN2 | SGBM NA ROI)
+        # MODO ESTEREO: GRID 2 LINHAS (CAM1/CAM2 | PAINEL CRISTA 1D + KALMAN)
         # =====================================================================
 
         else:
@@ -320,6 +351,10 @@ def main():
             if f0 is None or f1 is None:
                 time.sleep(0.005)
                 continue
+
+            # Grava apenas as entradas cruas das duas câmeras (antes de resize/retificação/HUD)
+            if recorder.is_recording:
+                recorder.submit(f0, f1, telemetry=telemetria_dados)
 
             data = scale_mgr.get()
 
@@ -383,16 +418,6 @@ def main():
             if now_debug - t_debug_last >= 1.0:
                 t_debug_last = now_debug
 
-            bin_vis_l = cv2.cvtColor(
-                roi_left,
-                cv2.COLOR_GRAY2BGR
-            )
-
-            bin_vis_r = cv2.cvtColor(
-                roi_right,
-                cv2.COLOR_GRAY2BGR
-            )
-
             # -----------------------------------------------------------------
             # Resultado geométrico válido.
             # -----------------------------------------------------------------
@@ -442,20 +467,6 @@ def main():
                     3
                 )
 
-                desenhar_segmento(
-                    bin_vis_l,
-                    left_candidate,
-                    (0, 255, 0),
-                    3
-                )
-
-                desenhar_segmento(
-                    bin_vis_r,
-                    right_candidate,
-                    (0, 255, 0),
-                    3
-                )
-
                 if visao_atualiza_angulo:
                     send_ang_serial(
                         media_angulo,
@@ -472,12 +483,7 @@ def main():
             # ROI e rótulos de cada célula do grid
             # -----------------------------------------------------------------
 
-            for frame in (
-                hough_vis_l,
-                hough_vis_r,
-                bin_vis_l,
-                bin_vis_r
-            ):
+            for frame in (hough_vis_l, hough_vis_r):
                 cv2.circle(
                     frame,
                     (cx, cy),
@@ -506,35 +512,13 @@ def main():
                 2
             )
 
-            cv2.putText(
-                bin_vis_l,
-                "Bin1 (Esquerda)",
-                (10, out_size[1] - 15),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (255, 255, 255),
-                2
-            )
-
-            cv2.putText(
-                bin_vis_r,
-                "Bin2 (Direita)",
-                (10, out_size[1] - 15),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (255, 255, 255),
-                2
-            )
-
             # -----------------------------------------------------------------
-            # Montagem do Grid:
+            # Montagem do Grid (2 linhas):
             # | Cam1 | Cam2 |
-            # | Bin1 | Bin2 |
-            # | SGBM na ROI |
+            # | Crista 1D + Hampel/Kalman |
             # -----------------------------------------------------------------
             row1_cams = cv2.hconcat([hough_vis_l, hough_vis_r])
-            row2_bins = cv2.hconcat([bin_vis_l, bin_vis_r])
-            row3_sgbm = getattr(
+            row2_sgbm = getattr(
                 detectar_e_reconstruir,
                 "last_sgbm_panel",
                 np.zeros((out_size[1], out_size[0] * 2, 3), dtype=np.uint8)
@@ -544,14 +528,11 @@ def main():
             w_total = out_size[0] * 2
             h_cell = out_size[1]
             cv2.line(row1_cams, (out_size[0], 0), (out_size[0], h_cell), (90, 90, 90), 2)
-            cv2.line(row2_bins, (out_size[0], 0), (out_size[0], h_cell), (90, 90, 90), 2)
-            cv2.line(row2_bins, (0, 0), (w_total, 0), (90, 90, 90), 2)
-            cv2.line(row3_sgbm, (0, 0), (w_total, 0), (90, 90, 90), 2)
+            cv2.line(row2_sgbm, (0, 0), (w_total, 0), (90, 90, 90), 2)
 
             display = cv2.vconcat([
                 row1_cams,
-                row2_bins,
-                row3_sgbm
+                row2_sgbm
             ])
 
         # =====================================================================
@@ -574,6 +555,21 @@ def main():
             stats_color,
             visao_atualiza_angulo
         )
+
+        # Indicador visual de gravação RAW apenas no display (nunca nos arquivos gravados)
+        if recorder.is_recording:
+            rec_st = recorder.get_status()
+            dur_i = int(rec_st.get("duration_s", 0.0))
+            rec_txt = f"REC RAW {dur_i // 60:02d}:{dur_i % 60:02d}"
+            dw = display.shape[1]
+            cv2.rectangle(display, (dw - 172, 8), (dw - 10, 36), (18, 18, 80), -1)
+            cv2.rectangle(display, (dw - 172, 8), (dw - 10, 36), (40, 40, 235), 1)
+            if int(now * 2) % 2 == 0:
+                cv2.circle(display, (dw - 156, 22), 5, (30, 30, 255), -1)
+            cv2.putText(
+                display, rec_txt, (dw - 144, 27),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2
+            )
 
         bridge.update_frame(display)
 
@@ -666,9 +662,19 @@ def main():
         elif ch == "!":
             resetar_stm32()
 
+        elif ch == "r":
+            st_rec = recorder.toggle()
+            print(
+                f">> [REC] {'GRAVANDO RAW' if st_rec['recording'] else 'PARADO'} "
+                f"({st_rec.get('session', '-')})"
+            )
+
     # =========================================================================
     # ENCERRAMENTO
     # =========================================================================
+
+    recorder.stop()
+    bridge.on_record_action = None
 
     cam0.stop()
     cam1.stop()

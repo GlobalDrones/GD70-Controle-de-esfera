@@ -252,6 +252,18 @@
     }
     .ctrl-btn:hover { background-color: var(--cyan); color: #000; }
 
+    @keyframes recPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); }
+      50%      { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0.0); }
+    }
+    .btn-rec-active {
+      background: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%) !important;
+      border-color: #fca5a5 !important;
+      color: #ffffff !important;
+      font-weight: 800 !important;
+      animation: recPulse 1.2s infinite;
+    }
+
     /* KPI & Gains */
     .kpi-grid {
       display: grid;
@@ -1149,6 +1161,7 @@
             </div>
             <div style="display:flex; gap:4px; align-items:center;">
               <span id="badgeCameraStatus" style="font-size:0.62rem; color:var(--text-muted); display:none;">⚪ OFFLINE</span>
+              <button class="btn" id="btnRecordRaw" style="padding:1px 7px; font-size:0.62rem; display:none;" onclick="toggleRawRecording()" title="Grava apenas a entrada crua das câmeras na Raspberry Pi (sem retificação nem HUD) para testes pós-campo">⏺ Gravar RAW</button>
               <button class="btn" id="btnPopoutCamera" style="padding:1px 6px; font-size:0.62rem; display:none;" onclick="openCameraPopout()" title="Abrir stream de vídeo em janela separada">🔗 Janela</button>
             </div>
           </div>
@@ -2134,16 +2147,99 @@
     }
 
     // --- A. Ponte HTTP/SSE da Raspberry Pi (bridge.py) ---
+    let recPollTimer = null;
+    let recBusy = false;
+    let lastRecState = false;
+
+    function formatRecTime(sec) {
+      const s = Math.max(0, Math.floor(sec || 0));
+      const mm = String(Math.floor(s / 60)).padStart(2, "0");
+      const ss = String(s % 60).padStart(2, "0");
+      return `${mm}:${ss}`;
+    }
+
+    function applyRecordStatus(st) {
+      const btn = document.getElementById("btnRecordRaw");
+      if (!btn || !st) return;
+      if (st.available === false) {
+        btn.disabled = true;
+        btn.classList.remove("btn-rec-active");
+        btn.innerText = "⏺ RAW Indisp.";
+        btn.title = st.error || "Gravação RAW indisponível neste servidor";
+        lastRecState = false;
+        return;
+      }
+      btn.disabled = false;
+      if (st.recording) {
+        btn.classList.add("btn-rec-active");
+        const durTxt = formatRecTime(st.duration_s);
+        const mbTxt = (st.size_mb != null) ? ` · ${Number(st.size_mb).toFixed(1)}MB` : "";
+        btn.innerText = `⏹ REC ${durTxt}${mbTxt}`;
+        btn.title = `Gravando câmeras cruas (${st.mode || "raw"}) em ${st.session || "..."} | ${st.frames || 0} frames (drop ${st.dropped || 0}) | Livre: ${st.free_gb || "?"} GB — clique para parar`;
+      } else {
+        btn.classList.remove("btn-rec-active");
+        btn.innerText = "⏺ Gravar RAW";
+        btn.title = `Grava apenas a entrada crua das câmeras na Raspberry Pi (Livre: ${st.free_gb || "?"} GB)`;
+      }
+      lastRecState = Boolean(st.recording);
+    }
+
+    async function pollRecordStatus() {
+      if (!raspBaseUrl || !evtSource) return;
+      try {
+        const res = await fetch(`${raspBaseUrl}/api/record?action=status`, { cache: "no-store" });
+        if (!res.ok) return;
+        const st = await res.json();
+        applyRecordStatus(st);
+      } catch (_) {}
+    }
+
+    async function toggleRawRecording() {
+      if (!raspBaseUrl || !evtSource) {
+        logMsg("Conecte-se à Raspberry Pi antes de gravar as câmeras.");
+        return;
+      }
+      if (recBusy) return;
+      recBusy = true;
+      const btn = document.getElementById("btnRecordRaw");
+      if (btn) btn.disabled = true;
+      try {
+        const action = lastRecState ? "stop" : "start";
+        const res = await fetch(`${raspBaseUrl}/api/record?action=${action}`, { cache: "no-store" });
+        const st = await res.json();
+        applyRecordStatus(st);
+        if (st.error) {
+          logMsg(`[REC RAW] Erro: ${st.error}`);
+        } else if (st.recording) {
+          logMsg(`[REC RAW] Gravação iniciada na Raspberry: ${st.session} (${st.free_gb} GB livres)`);
+        } else {
+          logMsg(`[REC RAW] Salvo: ${st.session} (${st.frames} frames, ${st.size_mb} MB, drop=${st.dropped})`);
+        }
+      } catch (err) {
+        logMsg(`[REC RAW] Falha de comunicação: ${err.message || err}`);
+      } finally {
+        recBusy = false;
+        if (btn) btn.disabled = false;
+      }
+    }
+
     function updateCameraUI(connected) {
       const badge = document.getElementById("badgeCameraStatus");
       const btnPop = document.getElementById("btnPopoutCamera");
+      const btnRec = document.getElementById("btnRecordRaw");
       const img = document.getElementById("cameraStreamImg");
       const holder = document.getElementById("cameraPlaceholder");
+      if (recPollTimer) { clearInterval(recPollTimer); recPollTimer = null; }
       if (connected && raspBaseUrl) {
         badge.style.display = "";
         badge.innerText = "🟢 AO VIVO";
         badge.style.color = "var(--green)";
         btnPop.style.display = "";
+        if (btnRec) {
+          btnRec.style.display = "";
+          pollRecordStatus();
+          recPollTimer = setInterval(pollRecordStatus, 1500);
+        }
         img.src = `${raspBaseUrl}/api/video?t=${Date.now()}`;
         img.style.display = "block";
         holder.style.display = "none";
@@ -2151,6 +2247,12 @@
         badge.innerText = "⚪ OFFLINE";
         badge.style.color = "var(--text-muted)";
         btnPop.style.display = "none";
+        if (btnRec) {
+          btnRec.style.display = "none";
+          btnRec.classList.remove("btn-rec-active");
+          btnRec.innerText = "⏺ Gravar RAW";
+        }
+        lastRecState = false;
         img.src = "";
         img.style.display = "none";
         holder.style.display = "flex";
