@@ -14,7 +14,8 @@ using std::isfinite; using std::isdigit;
 #define INPUT 0
 #define INPUT_PULLUP 2
 #define INPUT_PULLDOWN 3
-enum { PA0,PA1,PA2,PA3,PA5,PA6,PA7,PA15,PB0,PB5,PB6,PB7,PB8,PB9,PB10,PB12,PB13,PB14,PB15,PC13 };
+#define INPUT_ANALOG 4
+enum { PA0,PA1,PA2,PA3,PA5,PA6,PA7,PA15,PB0,PB3,PB5,PB6,PB7,PB8,PB9,PB10,PB12,PB13,PB14,PB15,PC13 };
 template<class T,class A,class B> T constrain(T x,A a,B b){return x<a?a:(x>b?b:x);}
 extern unsigned long g_us;
 inline unsigned long micros(){return g_us;}
@@ -24,6 +25,8 @@ inline void delayMicroseconds(unsigned u){g_us+=u;}
 inline void pinMode(int,int){}
 inline void digitalWrite(int,int){}
 inline int digitalRead(int){return 0;}
+inline void analogReadResolution(int){}
+inline int analogRead(int){return 0;}
 class String {
 public: std::string s;
   String(){} String(const char*c):s(c){} String(const std::string&x):s(x){}

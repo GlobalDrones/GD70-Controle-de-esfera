@@ -7,7 +7,10 @@ import threading
 from collections import deque
 import serial
 import subprocess
-from gpiozero import LED # Controle seguro do pino de reset na Raspberry Pi 5
+try:
+    from gpiozero import LED  # Controle seguro do pino de reset na Raspberry Pi 5
+except ImportError:
+    LED = None
 from collections import defaultdict
 
 # ===========================================================================

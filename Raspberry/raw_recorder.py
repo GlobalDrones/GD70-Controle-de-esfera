@@ -13,6 +13,8 @@ visão/controle em tempo real, codec MJPG em container AVI (resistente a
 queda súbita de bateria em campo) e proteção automática de espaço em disco.
 """
 
+from __future__ import annotations
+
 import csv
 import json
 import os
@@ -71,6 +73,7 @@ class RawCameraRecorder:
         self._files: list[str] = []
         self._last_error = ""
         self._last_size_bytes = 0
+        self._last_duration_s = 0.0
 
     @property
     def is_recording(self) -> bool:
@@ -172,6 +175,7 @@ class RawCameraRecorder:
         with self._lock:
             self._last_size_bytes = self._session_size_bytes()
             dur = max(0.0, time.monotonic() - self._started_mono) if self._started_mono > 0 else 0.0
+            self._last_duration_s = dur
             print(
                 f"[REC] Gravação RAW finalizada: {self._session_name} "
                 f"({self._frames_written} frames, {dur:.1f}s, "
@@ -365,7 +369,7 @@ class RawCameraRecorder:
         dur_s = (
             max(0.0, time.monotonic() - self._started_mono)
             if self._recording and self._started_mono > 0
-            else (0.0 if self._started_mono == 0 else round(self._frames_written / max(self.nominal_fps, 1.0), 1))
+            else self._last_duration_s
         )
         size_b = self._session_size_bytes() if self._recording else self._last_size_bytes
         return {

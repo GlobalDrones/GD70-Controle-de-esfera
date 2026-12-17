@@ -88,6 +88,9 @@ def _preprocessar_recorte(crop_bgr, scale=0.5):
     Combina filtro Morfológico Black-Hat (que suprime sombras largas e fundos escuros)
     com Adaptive Threshold de janela curta APENAS no recorte da ROI.
     """
+    if crop_bgr is None or crop_bgr.size == 0:
+        empty = np.zeros((1, 1), dtype=np.uint8)
+        return empty, empty
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
     enhanced = clahe.apply(gray)
 
@@ -1014,6 +1017,8 @@ def gerar_painel_subpixel_roi(
         return panel
 
     dist_crop = meta_l["dist_crop"]
+    if dist_crop is None or dist_crop.size == 0:
+        return panel
     circle_mask = meta_l["circle_mask"]
     x0, x1 = meta_l["x0"], meta_l["x1"]
     y0, y1 = meta_l["y0"], meta_l["y1"]

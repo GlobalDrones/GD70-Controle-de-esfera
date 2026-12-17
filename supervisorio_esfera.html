@@ -2752,7 +2752,7 @@
     // Teclado — tabela única em docs/COMANDOS.md (mesmas teclas da Rasp e do twin).
     // Letras que são comando do STM enviam a PRÓPRIA letra (tecla = comando); as demais
     // são locais e não colidem com nenhum comando do STM.
-    const TECLAS_STM_DIRETAS = new Set(["w", "s", "x", "a", "d", "c", "e", "b", "z", "t"]);
+    const TECLAS_STM_DIRETAS = new Set(["w", "s", "x", "a", "d", "c", "e", "z", "t"]);
     window.addEventListener("keydown", (e) => {
       if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;

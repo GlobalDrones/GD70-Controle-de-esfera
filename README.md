@@ -250,7 +250,7 @@ GD70-Controle-de-esfera/
 │   ├── camera_and_image_manipulation.py # Retificação, ROI circular e detecção do cabo
 │   ├── filtros_estatisticos.py          # Filtragem 1D na disparidade (MAD, reta, Hampel, Kalman)
 │   ├── serial_communication.py          # Auto-reconexão USB + reset físico GPIO18
-│   ├── calibration_manager.py.py        # Persistência JSON com checksum XOR (CAL_SAVE/CAL_LOAD)
+│   ├── calibration_manager.py           # Persistência JSON com checksum XOR (CAL_SAVE/CAL_LOAD)
 │   ├── pwm_input.py                     # Leitura dos canais do rádio RC (CH12–16)
 │   ├── video_streamer.py                # Captura assíncrona MJPG e streamer RTSP opcional
 │   ├── configs.py                       # Matrizes estéreo, escalas e configuração headless/VNC

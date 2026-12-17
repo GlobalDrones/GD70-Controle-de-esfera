@@ -1,3 +1,4 @@
+import serial_communication
 from video_streamer import *
 from serial_communication import *
 from camera_and_image_manipulation import *
@@ -14,6 +15,7 @@ visao_atualiza_angulo = True
 
 # Gerenciador de persistência da calibração (salva em ../calib.json)
 calib_manager = CalibrationManager()
+_orig_processar_telemetria = serial_communication.processar_linha_telemetria
 
 def _processar_linha_com_calib(linha: str) -> None:
     if calib_manager.handle_serial_line(linha):
@@ -201,8 +203,49 @@ def main():
     iniciar_pwm_control()
 
     # =========================================================================
-    # LOOP PRINCIPAL
+    # LOOP PRINCIPAL (try/finally garante flush da gravação RAW no Ctrl+C)
     # =========================================================================
+
+    try:
+        _run_main_loop(
+            cam0, cam1, cam_ativa, modo_mono, scale_mgr,
+            recorder, scale_key, gui_period
+        )
+    except KeyboardInterrupt:
+        print("\n[INFO] Interrupcao recebida (Ctrl+C). Encerrando com seguranca...")
+    finally:
+        recorder.stop()
+        bridge.on_record_action = None
+
+        cam0.stop()
+        cam1.stop()
+
+        if arduino is not None:
+            try:
+                arduino.close()
+            except Exception:
+                pass
+
+        if GUI_ENABLED:
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
+
+        print("[OK] Encerrado graciosamente")
+
+
+def _run_main_loop(
+    cam0, cam1, cam_ativa, modo_mono, scale_mgr,
+    recorder, scale_key, gui_period
+):
+    global visao_atualiza_angulo, GUI_ENABLED
+    fps = 0.0
+    t_last = time.time()
+    t_debug_last = 0.0
+    t_gui_last = 0.0
+    historico_angulos = deque(maxlen=1)
+    media_angulo = 0
 
     while True:
 
@@ -557,7 +600,7 @@ def main():
         )
 
         # Indicador visual de gravação RAW apenas no display (nunca nos arquivos gravados)
-        if recorder.is_recording:
+        if recorder.is_recording and display.shape[1] >= 190:
             rec_st = recorder.get_status()
             dur_i = int(rec_st.get("duration_s", 0.0))
             rec_txt = f"REC RAW {dur_i // 60:02d}:{dur_i % 60:02d}"
@@ -668,27 +711,6 @@ def main():
                 f">> [REC] {'GRAVANDO RAW' if st_rec['recording'] else 'PARADO'} "
                 f"({st_rec.get('session', '-')})"
             )
-
-    # =========================================================================
-    # ENCERRAMENTO
-    # =========================================================================
-
-    recorder.stop()
-    bridge.on_record_action = None
-
-    cam0.stop()
-    cam1.stop()
-
-    if arduino is not None:
-        arduino.close()
-
-    if GUI_ENABLED:
-        try:
-            cv2.destroyAllWindows()
-        except Exception:
-            pass
-
-    print("[OK] Encerrado graciosamente")
 
 
 if __name__ == "__main__":
