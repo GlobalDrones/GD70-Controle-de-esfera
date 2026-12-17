@@ -13,8 +13,12 @@ TECLAS_STM = set("wsxadcekypzt0F")
 # Controle de transmissão de ângulo pela visão.
 visao_atualiza_angulo = True
 
-# Gerenciador de persistência da calibração (salva em ../calib.json)
+# Gerenciador de persistência da calibração da MPU (salva em Raspberry/mpu_calib.json)
 calib_manager = CalibrationManager()
+calib_manager.bind_serial(
+    write_fn=lambda frame: send_cmd_serial(frame.rstrip("\r\n"), verbose=False),
+    encode_bytes=False,
+)
 _orig_processar_telemetria = serial_communication.processar_linha_telemetria
 
 def _processar_linha_com_calib(linha: str) -> None:
@@ -39,13 +43,13 @@ ROI_RADIUS_BASE = 300
 def main():
     global visao_atualiza_angulo, GUI_ENABLED
 
-    # Envia calib.json para o STM32 em background (send_cmd_serial ja adiciona '\n')
+    # Envia Raspberry/mpu_calib.json para o STM32 em background (se existir)
     calib_manager.start_sync_thread(
         write_fn=lambda frame: send_cmd_serial(frame.rstrip("\r\n"), verbose=False),
         encode_bytes=False,
         boot_delay=0.3,
         ack_timeout=1.5,
-        retries=5,
+        retries=8,
     )
 
     cmtx0, dist0, cmtx1, dist1, R_rel, T_rel = load_params()

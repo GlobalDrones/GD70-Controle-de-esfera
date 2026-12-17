@@ -7,9 +7,9 @@ import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
-# Caminho padrão: calib.json na raiz do repositório (um nível acima de Raspberry/)
+# Caminho padrão: mpu_calib.json em Raspberry/ (separado de ../calib.json dos motores do wizard!)
 DEFAULT_CALIB_PATH = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "calib.json")
+    os.path.join(os.path.dirname(__file__), "mpu_calib.json")
 )
 
 # Versão do schema — incremente se mudar a ordem ou quantidade de campos
@@ -133,7 +133,7 @@ class CalibrationManager:
 
             backup_params = self._read_json_file(self.backup_path)
             if backup_params is not None:
-                print("[CALIB] calib.json inválido; recuperado via calib.json.bak.")
+                print(f"[CALIB] {os.path.basename(self.filepath)} inválido; recuperado via backup.")
                 return backup_params
 
             return None
@@ -207,7 +207,7 @@ class CalibrationManager:
 
         params = self.load_params()
         if params is None:
-            print("[CALIB] Nenhum calib.json válido encontrado. Aguardando calibração.")
+            print(f"[CALIB] Nenhum {os.path.basename(self.filepath)} válido encontrado em {self.filepath}. Aguardando calibração ('z').")
             return False
 
         frame = self._build_load_frame(params)

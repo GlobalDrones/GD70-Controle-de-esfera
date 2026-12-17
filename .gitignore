@@ -15,3 +15,6 @@ Thumbs.db
 *.bin
 Raspberry/gravacoes/
 simulador_bancada/gravacoes/
+Raspberry/mpu_calib.json
+Raspberry/mpu_calib.json.bak
+Raspberry/mpu_calib.json.tmp

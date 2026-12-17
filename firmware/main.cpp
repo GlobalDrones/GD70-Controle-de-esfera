@@ -1888,11 +1888,24 @@ void setup() {
   }
 
   init_mpu();
-  if (!calibrar_mpu(true, false)) {
-    calib_ok = false;
-    Serial.println("[AVISO] Calibracao de boot recusada/falhou: malhas bloqueadas ate um 'z' valido.");
-  }
+
+  // Tenta carregar calibracao salva na Raspberry (Raspberry/mpu_calib.json) por ate 2 s
+  // antes de rodar a calibracao bloqueante de 9 s no boot.
   Serial.println("CAL_REQ");
+  unsigned long t_cal_wait = millis();
+  while (!calib_ok && (millis() - t_cal_wait < 2000UL)) {
+    processar_serial(Serial, bufUSB, descartUSB);
+    delay(5);
+  }
+  if (!calib_ok) {
+    if (calibrar_mpu(true, false)) {
+      enviar_calibracao_json();
+    } else {
+      calib_ok = false;
+      Serial.println("[AVISO] Calibracao de boot recusada/falhou: malhas bloqueadas ate um 'z' valido.");
+      Serial.println("CAL_REQ");
+    }
+  }
 
   yaw_gyro = 0.0f;
   last_time_us = micros();
