@@ -46,21 +46,21 @@ class AsyncCamera:
         self.height = height
 
         self.frame = None
+        self.last_frame_ts = 0.0
         self.lock = threading.Lock()
 
         self.running = False
         self._cap = None
         self._thread = None
 
-        # Controle de reconexão
+        # Controle de reconexão em background (NUNCA reinicia o processo / STM32)
         self.reconnect_delay = 1.0
-        # Após N reconexões seguidas sem frames, o processo se reinicia
-        # (os.execv): reiniciar o programa é o que comprovadamente destrava.
-        self.max_failed_reconnects = 3
+        self.max_reconnect_delay = 5.0
         self._failed_reconnects = 0
 
-    def _open_camera(self):
-        print(f"[INFO] Conectando {self.name}...")
+    def _open_camera(self, verbose=True):
+        if verbose:
+            print(f"[INFO] Conectando {self.name}...")
 
         # Dispositivo local (/dev/...) -> V4L2 direto. Sem backend explícito o
         # OpenCV tenta o GStreamer primeiro, que sempre falha aqui.
@@ -70,7 +70,8 @@ class AsyncCamera:
 
         if not cap.isOpened():
             cap.release()
-            print(f"[ERRO] Nao abriu {self.src}")
+            if verbose:
+                print(f"[ERRO] Nao abriu {self.src}")
             return False
 
         if is_local:
@@ -92,7 +93,8 @@ class AsyncCamera:
 
         if not got_frame:
             cap.release()
-            print(f"[ERRO] {self.name} abriu mas nao entregou frames")
+            if verbose:
+                print(f"[ERRO] {self.name} abriu mas nao entregou frames")
             return False
 
         self._cap = cap
@@ -101,18 +103,20 @@ class AsyncCamera:
         return True
 
     def start(self):
-        if not self._open_camera():
-            return False
+        """Inicia a thread de captura/reconexão contínua.
 
+        Mesmo que a câmera não esteja disponível no boot, a thread permanece
+        ativa tentando reconectar em background (hot-plug) sem derrubar o app.
+        """
+        opened = self._open_camera()
         self.running = True
-
         self._thread = threading.Thread(
             target=self._loop,
-            daemon=True
+            daemon=True,
+            name=f"cam-{self.name}",
         )
         self._thread.start()
-
-        return True
+        return opened
 
     def _loop(self):
         while self.running:
@@ -122,51 +126,71 @@ class AsyncCamera:
             # ---------------------------------------------------------------
             if self._cap is None or not self._cap.isOpened():
 
-                print(f"[AVISO] {self.name} desconectada.")
-                print(f"[INFO] Tentando reconectar {self.name}...")
+                if self._failed_reconnects == 0:
+                    print(f"[AVISO] {self.name} desconectada. Tentando reconectar em background...")
 
                 if self._cap is not None:
-                    self._cap.release()
+                    try:
+                        self._cap.release()
+                    except Exception:
+                        pass
                     self._cap = None
 
-                time.sleep(self.reconnect_delay)
+                with self.lock:
+                    self.frame = None
+
+                backoff = min(
+                    self.max_reconnect_delay,
+                    self.reconnect_delay * (1.0 + 0.5 * min(self._failed_reconnects, 8))
+                )
+                time.sleep(backoff)
 
                 if not self.running:
                     break
 
-                if self._open_camera():
+                verbose_try = (self._failed_reconnects < 2) or (self._failed_reconnects % 30 == 0)
+                if self._open_camera(verbose=verbose_try):
+                    self._failed_reconnects = 0
                     print(f"[OK] {self.name} reconectada!")
                 else:
                     self._failed_reconnects += 1
-                    if self._failed_reconnects >= self.max_failed_reconnects:
-                        self._restart_process()
-                    time.sleep(self.reconnect_delay)
+                    if self._failed_reconnects in (3, 10) or (self._failed_reconnects % 30 == 0):
+                        print(
+                            f"[AVISO] {self.name} indisponivel apos {self._failed_reconnects} tentativas "
+                            f"(controle/STM32/bridge seguem ativos; tentando a cada {self.max_reconnect_delay:.0f}s)."
+                        )
 
                 continue
 
             # ---------------------------------------------------------------
             # Tenta capturar frame
             # ---------------------------------------------------------------
-            ret, frame = self._cap.read()
+            try:
+                ret, frame = self._cap.read()
+            except Exception:
+                ret, frame = False, None
 
             if ret and frame is not None and frame.size > 0:
-                
+
                 frame = cv2.rotate(frame, cv2.ROTATE_180)
                 with self.lock:
                     self.frame = frame
+                    self.last_frame_ts = time.monotonic()
                 self._failed_reconnects = 0
 
             else:
 
                 # -----------------------------------------------------------
                 # A câmera provavelmente caiu.
-                #
                 # Libera o VideoCapture para que uma nova instância possa
-                # ser criada quando o dispositivo USB voltar.
+                # ser criada quando o dispositivo USB voltar, SEM derrubar o app.
                 # -----------------------------------------------------------
-                print(f"[AVISO] Falha ao ler {self.name}. Reconectando...")
+                print(f"[AVISO] Falha ao ler {self.name}. Liberando captura e reconectando...")
 
-                self._cap.release()
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
                 self._cap = None
 
                 with self.lock:
@@ -174,19 +198,13 @@ class AsyncCamera:
 
                 time.sleep(self.reconnect_delay)
 
-    def _restart_process(self):
-        print(f"[ERRO] {self.name} travada apos {self._failed_reconnects} "
-              f"reconexoes. Reiniciando o processo...", flush=True)
-        if self._cap is not None:
-            self._cap.release()
-            self._cap = None
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os.execv(sys.executable, [sys.executable] + sys.argv)
-
-    def read(self):
+    def read(self, max_age_s: float = 2.0):
         with self.lock:
-            return self.frame.copy() if self.frame is not None else None
+            if self.frame is None:
+                return None
+            if max_age_s > 0 and (time.monotonic() - self.last_frame_ts) > max_age_s:
+                return None
+            return self.frame.copy()
 
     def stop(self):
         self.running = False

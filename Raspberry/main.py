@@ -52,93 +52,14 @@ def main():
         retries=8,
     )
 
-    cmtx0, dist0, cmtx1, dist1, R_rel, T_rel = load_params()
+    # Inicia imediatamente controle via rádio RC e gravador RAW — independentes das câmeras!
+    # Mesmo que nenhuma câmera esteja conectada, STM32, bridge HTTP/SSE/TCP, supervisório
+    # e rádio RC (incluindo parada geral 'k' e corte 'F') permanecem 100% operacionais.
+    try:
+        iniciar_pwm_control()
+    except Exception as exc:
+        print(f"[AVISO] Radio RC (PWM GPIO) indisponivel: {exc} — controle HTTP/Serial segue ativo.")
 
-    cam0 = AsyncCamera(
-        CAM0_ID,
-        "cam0-esq",
-        FRAME_W,
-        FRAME_H
-    )
-
-    cam1 = AsyncCamera(
-        CAM1_ID,
-        "cam1-dir",
-        FRAME_W,
-        FRAME_H
-    )
-
-    ok0 = cam0.start()
-    ok1 = cam1.start()
-
-    if not ok0 and not ok1:
-        print("[ERRO] Nenhuma camera abriu.")
-
-        if arduino is not None:
-            arduino.close()
-
-        sys.exit(1)
-
-    # Modo mono: apenas uma câmera disponível.
-    modo_mono = not (ok0 and ok1)
-
-    cam_ativa = cam0 if ok0 else cam1
-
-    scale_mgr = None
-
-    if not modo_mono:
-        scale_mgr = ScaleManager(
-            cmtx0,
-            dist0,
-            cmtx1,
-            dist1,
-            R_rel,
-            T_rel,
-            FRAME_W,
-            FRAME_H
-        )
-    else:
-        print(
-            f"[AVISO] So {cam_ativa.name} abriu. "
-            "Rodando em modo MONO."
-        )
-
-    # -----------------------------------------------------------------------
-    # Aguarda os primeiros frames.
-    # -----------------------------------------------------------------------
-
-    print("[INFO] Aguardando o primeiro frame...")
-
-    t_wait = time.time() + 15
-
-    while time.time() < t_wait:
-
-        if modo_mono:
-            if cam_ativa.read() is not None:
-                break
-
-        elif cam0.read() is not None and cam1.read() is not None:
-            break
-
-        time.sleep(0.1)
-
-    else:
-        print(
-            "[ERRO] Timeout aguardando as cameras. "
-            "Verifique o RTSP."
-        )
-
-        cam0.stop()
-        cam1.stop()
-
-        if arduino is not None:
-            arduino.close()
-
-        sys.exit(1)
-
-    # -----------------------------------------------------------------------
-    # Gravador assíncrono das câmeras cruas (RAW, sem retificação nem HUD)
-    # -----------------------------------------------------------------------
     rec_dir = os.environ.get("ESFERA_REC_DIR") or None
     auto_rec = os.environ.get("ESFERA_AUTO_REC", "0").strip().lower() in ("1", "true", "yes", "on")
     for idx_arg, arg in enumerate(sys.argv[1:]):
@@ -162,23 +83,59 @@ def main():
     if auto_rec:
         recorder.start(label="auto")
 
-    print("[OK] Loop de tempo real iniciado!")
+    cmtx0, dist0, cmtx1, dist1, R_rel, T_rel = load_params()
 
-    # -----------------------------------------------------------------------
-    # Estado inicial.
-    # -----------------------------------------------------------------------
-
+    scale_mgr = ScaleManager(
+        cmtx0,
+        dist0,
+        cmtx1,
+        dist1,
+        R_rel,
+        T_rel,
+        FRAME_W,
+        FRAME_H
+    )
     scale_key = ord("3")
+    scale_mgr.set(SCALES[scale_key])
 
-    if not modo_mono:
-        scale_mgr.set(SCALES[scale_key])
+    cam0 = AsyncCamera(
+        CAM0_ID,
+        "cam0-esq",
+        FRAME_W,
+        FRAME_H
+    )
 
-    fps = 0.0
-    t_last = time.time()
-    t_debug_last = 0.0
+    cam1 = AsyncCamera(
+        CAM1_ID,
+        "cam1-dir",
+        FRAME_W,
+        FRAME_H
+    )
 
-    historico_angulos = deque(maxlen=1)
-    media_angulo = 0
+    ok0 = cam0.start()
+    ok1 = cam1.start()
+
+    if ok0 and ok1:
+        print("[OK] Ambas as cameras conectadas (modo ESTEREO).")
+    elif ok0 or ok1:
+        viva = cam0.name if ok0 else cam1.name
+        print(f"[AVISO] Apenas {viva} abriu (modo MONO; outra camera tentara reconectar em background).")
+    else:
+        print(
+            "[AVISO] Nenhuma camera abriu no boot — operando em modo SEM CAMERA "
+            "(STM32, bridge :8080/:9999, supervisorio e radio RC 100% ativos; "
+            "reconexao automatica das cameras em background)."
+        )
+
+    # Aguarda brevemente (ate 2 s) o primeiro frame apenas se alguma camera ja abriu; nunca aborta.
+    if ok0 or ok1:
+        t_wait = time.time() + 2.0
+        while time.time() < t_wait:
+            if (ok0 and cam0.read() is not None) or (ok1 and cam1.read() is not None):
+                break
+            time.sleep(0.05)
+
+    print("[OK] Loop de tempo real iniciado!")
 
     if GUI_ENABLED:
         try:
@@ -202,9 +159,6 @@ def main():
         )
 
     gui_period = 1.0 / max(GUI_MAX_FPS, 0.1)
-    t_gui_last = 0.0
-
-    iniciar_pwm_control()
 
     # =========================================================================
     # LOOP PRINCIPAL (try/finally garante flush da gravação RAW no Ctrl+C)
@@ -212,7 +166,7 @@ def main():
 
     try:
         _run_main_loop(
-            cam0, cam1, cam_ativa, modo_mono, scale_mgr,
+            cam0, cam1, scale_mgr,
             recorder, scale_key, gui_period
         )
     except KeyboardInterrupt:
@@ -239,8 +193,32 @@ def main():
         print("[OK] Encerrado graciosamente")
 
 
+def _criar_frame_sem_camera(w=640, h=360):
+    """Frame informativo para /api/video quando ambas as câmeras estão fora do ar."""
+    img = np.full((h, w, 3), 18, dtype=np.uint8)
+    cv2.rectangle(img, (18, 95), (w - 18, h - 35), (30, 30, 70), -1)
+    cv2.rectangle(img, (18, 95), (w - 18, h - 35), (0, 140, 255), 2)
+    cv2.putText(
+        img, "SEM SINAL DAS CAMERAS (RECONECTANDO...)",
+        (36, 155), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 180, 255), 2
+    )
+    cv2.putText(
+        img, "STM32, Telemetria, Bridge, Radio RC e Controle Manual",
+        (36, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (180, 255, 180), 1
+    )
+    cv2.putText(
+        img, "permanecem 100% ATIVOS. Visao retomara automaticamente.",
+        (36, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (180, 255, 180), 1
+    )
+    cv2.putText(
+        img, "Dica: use Heading MANUAL (H2) ou OFF (H0) enquanto sem video.",
+        (36, 280), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (200, 200, 220), 1
+    )
+    return img
+
+
 def _run_main_loop(
-    cam0, cam1, cam_ativa, modo_mono, scale_mgr,
+    cam0, cam1, scale_mgr,
     recorder, scale_key, gui_period
 ):
     global visao_atualiza_angulo, GUI_ENABLED
@@ -248,29 +226,53 @@ def _run_main_loop(
     t_last = time.time()
     t_debug_last = 0.0
     t_gui_last = 0.0
+    t_err_last = 0.0
     historico_angulos = deque(maxlen=1)
     media_angulo = 0
+    ultimo_modo_visao = None
 
     while True:
 
         stats_str = "SEM LINHA 3D VALIDA"
         stats_color = (255, 255, 0)
 
+        f0 = cam0.read()
+        f1 = cam1.read()
+
+        if f0 is not None and f1 is not None:
+            modo_atual = "ESTEREO"
+        elif f0 is not None or f1 is not None:
+            modo_atual = "MONO"
+        else:
+            modo_atual = "SEM_CAMERAS"
+
+        if modo_atual != ultimo_modo_visao:
+            print(f"[VISAO] Modo alterado: {ultimo_modo_visao or 'INIT'} -> {modo_atual}")
+            ultimo_modo_visao = modo_atual
+
         # =====================================================================
-        # MODO MONO
+        # MODO DEGRADADO SEGURO: 0 CAMERAS (CONTROLE/STM32/BRIDGE SEGUEM ATIVOS)
         # =====================================================================
 
-        if modo_mono:
+        if modo_atual == "SEM_CAMERAS":
+            display = _criar_frame_sem_camera(640, 360)
+            stats_str = "SEM CAMERAS | RECONECTANDO | CONTROLE STM32 ATIVO"
+            stats_color = (0, 140, 255)
+            fps = 0.0
+            time.sleep(0.18)
 
-            f0 = cam_ativa.read()
+        # =====================================================================
+        # MODO MONO DINAMICO (1 CAMERA ATIVA: FALLBACK AUTOMATICO SEM QUEDA)
+        # =====================================================================
 
-            if f0 is None:
-                time.sleep(0.005)
-                continue
+        elif modo_atual == "MONO":
 
-            # Grava apenas a entrada crua da câmera (antes de resize/detecção/overlays)
+            cam_ativa = cam0 if f0 is not None else cam1
+            f_mono = f0 if f0 is not None else f1
+
+            # Grava apenas a entrada crua da câmera ativa (antes de resize/detecção/overlays)
             if recorder.is_recording:
-                recorder.submit(f0, None, telemetry=telemetria_dados)
+                recorder.submit(f_mono, None, telemetry=telemetria_dados)
 
             escala = SCALES[scale_key]
 
@@ -279,112 +281,89 @@ def _run_main_loop(
                 max(2, int(FRAME_H * escala))
             )
 
-            if (f0.shape[1], f0.shape[0]) != out_size:
-                f0 = cv2.resize(
-                    f0,
-                    out_size,
-                    interpolation=cv2.INTER_AREA
+            try:
+                if (f_mono.shape[1], f_mono.shape[0]) != out_size:
+                    f_mono = cv2.resize(
+                        f_mono,
+                        out_size,
+                        interpolation=cv2.INTER_AREA
+                    )
+
+                rect_l = f_mono
+                hough_vis = rect_l.copy()
+
+                cx = out_size[0] // 2
+                cy = out_size[1] // 2
+
+                roi_radius = int(ROI_RADIUS_BASE * escala)
+
+                angulo, linha, dist_alvo, _ = detectar_linha_mono(
+                    rect_l,
+                    cx,
+                    cy,
+                    roi_radius
                 )
 
-            rect_l = f0
-            hough_vis = rect_l.copy()
+                if angulo is not None:
 
-            cx = out_size[0] // 2
-            cy = out_size[1] // 2
+                    historico_angulos.append(angulo)
 
-            roi_radius = int(ROI_RADIUS_BASE * escala)
+                    media_angulo = int(
+                        sum(historico_angulos)
+                        / len(historico_angulos)
+                    )
 
-            angulo, linha, dist_alvo, roi_bin = detectar_linha_mono(
-                rect_l,
-                cx,
-                cy,
-                roi_radius
-            )
+                    stats_str = (
+                        f"ALVO MONO ({cam_ativa.name}) | "
+                        f"Bearing: {angulo:+.1f} deg | "
+                        f"SEM DISTANCIA"
+                    )
 
-            bin_vis = cv2.cvtColor(
-                roi_bin,
-                cv2.COLOR_GRAY2BGR
-            )
+                    stats_color = (0, 255, 0)
 
-            if angulo is not None:
+                    x1, y1, x2, y2 = linha
 
-                historico_angulos.append(angulo)
+                    cv2.line(
+                        hough_vis,
+                        (x1, y1),
+                        (x2, y2),
+                        (0, 255, 0),
+                        3
+                    )
 
-                media_angulo = int(
-                    sum(historico_angulos)
-                    / len(historico_angulos)
-                )
+                    if visao_atualiza_angulo:
+                        send_ang_serial(media_angulo, -1.0)
+                else:
+                    stats_str = f"MODO MONO ({cam_ativa.name}) | SEM LINHA"
+                    stats_color = (0, 200, 255)
 
-                stats_str = (
-                    f"ALVO MONO | "
-                    f"Bearing: {angulo:+.1f} deg | "
-                    f"Med: {media_angulo:+.1f} deg | "
-                    f"SEM DISTANCIA"
-                )
-
-                stats_color = (0, 255, 0)
-
-                x1, y1, x2, y2 = linha
-
-                cv2.line(
+                cv2.circle(
                     hough_vis,
-                    (x1, y1),
-                    (x2, y2),
-                    (0, 255, 0),
-                    3
+                    (cx, cy),
+                    roi_radius,
+                    (0, 255, 255),
+                    2
                 )
 
-                cv2.line(
-                    bin_vis,
-                    (x1, y1),
-                    (x2, y2),
-                    (0, 255, 0),
-                    3
+                cv2.putText(
+                    hough_vis,
+                    f"Cam {cam_ativa.name} (MONO — outra reconectando)",
+                    (10, out_size[1] - 20),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 255),
+                    2
                 )
 
-                if visao_atualiza_angulo:
-                    send_ang_serial(media_angulo, -1.0)
-
-            cv2.circle(
-                hough_vis,
-                (cx, cy),
-                roi_radius,
-                (0, 255, 255),
-                2
-            )
-
-            cv2.circle(
-                bin_vis,
-                (cx, cy),
-                roi_radius,
-                (0, 255, 255),
-                1
-            )
-
-            cv2.putText(
-                hough_vis,
-                f"Cam {cam_ativa.name} (MONO)",
-                (10, out_size[1] - 20),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 255, 255),
-                2
-            )
-
-            cv2.putText(
-                bin_vis,
-                "Binarizacao",
-                (10, out_size[1] - 20),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (255, 255, 255),
-                2
-            )
-
-            display = cv2.hconcat([
-                hough_vis,
-                bin_vis
-            ])
+                display = hough_vis
+            except Exception as exc:
+                now_e = time.time()
+                if now_e - t_err_last >= 2.0:
+                    print(f"[AVISO VISAO MONO] Erro no quadro (ignorado com seguranca): {exc}")
+                    t_err_last = now_e
+                display = _criar_frame_sem_camera(640, 360)
+                stats_str = "ERRO TRANSITORIO NA VISAO MONO | STM32 ATIVO"
+                stats_color = (0, 140, 255)
 
         # =====================================================================
         # MODO ESTEREO: GRID 2 LINHAS (CAM1/CAM2 | PAINEL CRISTA 1D + KALMAN)
@@ -392,195 +371,197 @@ def _run_main_loop(
 
         else:
 
-            f0 = cam0.read()
-            f1 = cam1.read()
-
-            if f0 is None or f1 is None:
-                time.sleep(0.005)
-                continue
-
             # Grava apenas as entradas cruas das duas câmeras (antes de resize/retificação/HUD)
             if recorder.is_recording:
                 recorder.submit(f0, f1, telemetry=telemetria_dados)
 
-            data = scale_mgr.get()
+            try:
+                data = scale_mgr.get()
 
-            out_size = data["size"]
-            geometry = data["geometry"]
+                out_size = data["size"]
+                geometry = data["geometry"]
 
-            if (f0.shape[1], f0.shape[0]) != out_size:
-                f0 = cv2.resize(
-                    f0,
-                    out_size,
-                    interpolation=cv2.INTER_AREA
-                )
-
-            if (f1.shape[1], f1.shape[0]) != out_size:
-                f1 = cv2.resize(
-                    f1,
-                    out_size,
-                    interpolation=cv2.INTER_AREA
-                )
-
-            # Retificação.
-            rect_l = cv2.remap(
-                f0,
-                geometry["map1x"],
-                geometry["map1y"],
-                cv2.INTER_LINEAR
-            )
-
-            rect_r = cv2.remap(
-                f1,
-                geometry["map2x"],
-                geometry["map2y"],
-                cv2.INTER_LINEAR
-            )
-
-            hough_vis_l = rect_l.copy()
-            hough_vis_r = rect_r.copy()
-
-            cx = out_size[0] // 2
-            cy = out_size[1] // 2
-
-            roi_radius = int(ROI_RADIUS_BASE * SCALES[scale_key])
-
-            (
-                reconstruction,
-                roi_left,
-                roi_right,
-                edges_left,
-                edges_right
-            ) = detectar_e_reconstruir(
-                rect_l,
-                rect_r,
-                geometry,
-                cx,
-                cy,
-                roi_radius,
-                SCALES[scale_key]
-            )
-
-            now_debug = time.time()
-            if now_debug - t_debug_last >= 1.0:
-                t_debug_last = now_debug
-
-            # -----------------------------------------------------------------
-            # Resultado geométrico válido.
-            # -----------------------------------------------------------------
-
-            if reconstruction is not None:
-
-                angulo = reconstruction["bearing"]
-                dist_alvo = reconstruction["distance"]
-
-                historico_angulos.append(angulo)
-
-                media_angulo = int(
-                    sum(historico_angulos)
-                    / len(historico_angulos)
-                )
-
-                if dist_alvo >= 0:
-                    stats_str = (
-                        f"LINHA 3D | "
-                        f"D MEDIA: {dist_alvo:.2f}m | "
-                        f"Bearing: {angulo:+.1f} deg | "
-                        f"Plano: {reconstruction['plane_sine']:.3f}"
+                if (f0.shape[1], f0.shape[0]) != out_size:
+                    f0 = cv2.resize(
+                        f0,
+                        out_size,
+                        interpolation=cv2.INTER_AREA
                     )
-                    stats_color = (0, 255, 0)
+
+                if (f1.shape[1], f1.shape[0]) != out_size:
+                    f1 = cv2.resize(
+                        f1,
+                        out_size,
+                        interpolation=cv2.INTER_AREA
+                    )
+
+                # Retificação.
+                rect_l = cv2.remap(
+                    f0,
+                    geometry["map1x"],
+                    geometry["map1y"],
+                    cv2.INTER_LINEAR
+                )
+
+                rect_r = cv2.remap(
+                    f1,
+                    geometry["map2x"],
+                    geometry["map2y"],
+                    cv2.INTER_LINEAR
+                )
+
+                hough_vis_l = rect_l.copy()
+                hough_vis_r = rect_r.copy()
+
+                cx = out_size[0] // 2
+                cy = out_size[1] // 2
+
+                roi_radius = int(ROI_RADIUS_BASE * SCALES[scale_key])
+
+                (
+                    reconstruction,
+                    roi_left,
+                    roi_right,
+                    edges_left,
+                    edges_right
+                ) = detectar_e_reconstruir(
+                    rect_l,
+                    rect_r,
+                    geometry,
+                    cx,
+                    cy,
+                    roi_radius,
+                    SCALES[scale_key]
+                )
+
+                now_debug = time.time()
+                if now_debug - t_debug_last >= 1.0:
+                    t_debug_last = now_debug
+
+                # -----------------------------------------------------------------
+                # Resultado geométrico válido.
+                # -----------------------------------------------------------------
+
+                if reconstruction is not None:
+
+                    angulo = reconstruction["bearing"]
+                    dist_alvo = reconstruction["distance"]
+
+                    historico_angulos.append(angulo)
+
+                    media_angulo = int(
+                        sum(historico_angulos)
+                        / len(historico_angulos)
+                    )
+
+                    if dist_alvo >= 0:
+                        stats_str = (
+                            f"LINHA 3D | "
+                            f"D MEDIA: {dist_alvo:.2f}m | "
+                            f"Bearing: {angulo:+.1f} deg | "
+                            f"Plano: {reconstruction['plane_sine']:.3f}"
+                        )
+                        stats_color = (0, 255, 0)
+                    else:
+                        stats_str = (
+                            f"LINHA 2D (SEM PROFUNDIDADE) | "
+                            f"Bearing: {angulo:+.1f} deg | "
+                            f"Plano: {reconstruction['plane_sine']:.3f}"
+                        )
+                        stats_color = (0, 200, 255)
+
+                    left_candidate = reconstruction["left"]
+                    right_candidate = reconstruction["right"]
+
+                    desenhar_segmento(
+                        hough_vis_l,
+                        left_candidate,
+                        (0, 255, 0),
+                        3
+                    )
+
+                    desenhar_segmento(
+                        hough_vis_r,
+                        right_candidate,
+                        (0, 255, 0),
+                        3
+                    )
+
+                    if visao_atualiza_angulo:
+                        send_ang_serial(
+                            media_angulo,
+                            dist_alvo
+                        )
+
                 else:
                     stats_str = (
-                        f"LINHA 2D (SEM PROFUNDIDADE) | "
-                        f"Bearing: {angulo:+.1f} deg | "
-                        f"Plano: {reconstruction['plane_sine']:.3f}"
+                        "SEM RECONSTRUCAO 3D VALIDA "
+                        "| Verifique as duas deteccoes"
                     )
-                    stats_color = (0, 200, 255)
 
-                left_candidate = reconstruction["left"]
-                right_candidate = reconstruction["right"]
+                # -----------------------------------------------------------------
+                # ROI e rótulos de cada célula do grid
+                # -----------------------------------------------------------------
 
-                desenhar_segmento(
+                for frame in (hough_vis_l, hough_vis_r):
+                    cv2.circle(
+                        frame,
+                        (cx, cy),
+                        roi_radius,
+                        (0, 255, 255),
+                        1
+                    )
+
+                cv2.putText(
                     hough_vis_l,
-                    left_candidate,
-                    (0, 255, 0),
-                    3
-                )
-
-                desenhar_segmento(
-                    hough_vis_r,
-                    right_candidate,
-                    (0, 255, 0),
-                    3
-                )
-
-                if visao_atualiza_angulo:
-                    send_ang_serial(
-                        media_angulo,
-                        dist_alvo
-                    )
-
-            else:
-                stats_str = (
-                    "SEM RECONSTRUCAO 3D VALIDA "
-                    "| Verifique as duas deteccoes"
-                )
-
-            # -----------------------------------------------------------------
-            # ROI e rótulos de cada célula do grid
-            # -----------------------------------------------------------------
-
-            for frame in (hough_vis_l, hough_vis_r):
-                cv2.circle(
-                    frame,
-                    (cx, cy),
-                    roi_radius,
+                    "Cam1 (Esquerda)",
+                    (10, out_size[1] - 15),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
                     (0, 255, 255),
-                    1
+                    2
                 )
 
-            cv2.putText(
-                hough_vis_l,
-                "Cam1 (Esquerda)",
-                (10, out_size[1] - 15),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 255, 255),
-                2
-            )
+                cv2.putText(
+                    hough_vis_r,
+                    "Cam2 (Direita)",
+                    (10, out_size[1] - 15),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 255),
+                    2
+                )
 
-            cv2.putText(
-                hough_vis_r,
-                "Cam2 (Direita)",
-                (10, out_size[1] - 15),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 255, 255),
-                2
-            )
+                # -----------------------------------------------------------------
+                # Montagem do Grid (2 linhas):
+                # | Cam1 | Cam2 |
+                # | Crista 1D + Hampel/Kalman |
+                # -----------------------------------------------------------------
+                row1_cams = cv2.hconcat([hough_vis_l, hough_vis_r])
+                row2_sgbm = getattr(
+                    detectar_e_reconstruir,
+                    "last_sgbm_panel",
+                    np.zeros((out_size[1], out_size[0] * 2, 3), dtype=np.uint8)
+                )
 
-            # -----------------------------------------------------------------
-            # Montagem do Grid (2 linhas):
-            # | Cam1 | Cam2 |
-            # | Crista 1D + Hampel/Kalman |
-            # -----------------------------------------------------------------
-            row1_cams = cv2.hconcat([hough_vis_l, hough_vis_r])
-            row2_sgbm = getattr(
-                detectar_e_reconstruir,
-                "last_sgbm_panel",
-                np.zeros((out_size[1], out_size[0] * 2, 3), dtype=np.uint8)
-            )
+                # Linhas divisórias do grid
+                w_total = out_size[0] * 2
+                h_cell = out_size[1]
+                cv2.line(row1_cams, (out_size[0], 0), (out_size[0], h_cell), (90, 90, 90), 2)
+                cv2.line(row2_sgbm, (0, 0), (w_total, 0), (90, 90, 90), 2)
 
-            # Linhas divisórias do grid
-            w_total = out_size[0] * 2
-            h_cell = out_size[1]
-            cv2.line(row1_cams, (out_size[0], 0), (out_size[0], h_cell), (90, 90, 90), 2)
-            cv2.line(row2_sgbm, (0, 0), (w_total, 0), (90, 90, 90), 2)
-
-            display = cv2.vconcat([
-                row1_cams,
-                row2_sgbm
-            ])
+                display = cv2.vconcat([
+                    row1_cams,
+                    row2_sgbm
+                ])
+            except Exception as exc:
+                now_e = time.time()
+                if now_e - t_err_last >= 2.0:
+                    print(f"[AVISO VISAO ESTEREO] Erro no quadro (ignorado com seguranca): {exc}")
+                    t_err_last = now_e
+                display = _criar_frame_sem_camera(640, 360)
+                stats_str = "ERRO TRANSITORIO NA VISAO ESTEREO | STM32 ATIVO"
+                stats_color = (0, 140, 255)
 
         # =====================================================================
         # FPS E TRANSMISSÃO
@@ -588,10 +569,13 @@ def _run_main_loop(
 
         now = time.time()
 
-        fps = (
-            0.9 * fps
-            + 0.1 / max(now - t_last, 1e-6)
-        )
+        if modo_atual == "SEM_CAMERAS":
+            fps = 0.0
+        else:
+            fps = (
+                0.9 * fps
+                + 0.1 / max(now - t_last, 1e-6)
+            )
 
         t_last = now
 
